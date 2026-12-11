@@ -128,6 +128,7 @@ bool directx12_renderer::end_frame(bool vsync)
 	if (FAILED(frame.command_list->Close())) return false;
 	ID3D12CommandList* lists[]{ frame.command_list.Get() };
 	frame.fence_value = device_->graphics_queue().execute(lists, _countof(lists));
+	if (frame.fence_value) latest_submission_ = frame.fence_value;
 	recording_ = false;
 	return frame.fence_value != 0 && SUCCEEDED(swap_chain_->Present(vsync ? 1 : 0, 0));
 }

@@ -1,4 +1,4 @@
-.vs/
+﻿.vs/
 **/bin/
 **/obj/
 **/x64/
@@ -20,3 +20,11 @@ Rendering/3dgp/
 ShaderLab/External/DirectXTex/Bin/
 
 /Build/Networking/
+
+/Build/CombatVfx/
+
+/Build/Authoring/
+/Rendering/resources/generated/
+
+editor-layout.ini
+/Rendering/load-profile.tsv

@@ -112,3 +112,24 @@ LANの部屋自動検索：[LAN_DISCOVERY_GUIDE.md](LAN_DISCOVERY_GUIDE.md)（�
 
 
 設定・接続画面のパッド操作：[CONTROLLER_MENU_GUIDE.md](CONTROLLER_MENU_GUIDE.md)。同じLANの接続手順と手入力：[LAN_CONNECTION_GUIDE.md](LAN_CONNECTION_GUIDE.md)。
+
+
+通常Colliderと格闘の赤/緑判定表示：[CONTACT_DEBUG_GUIDE.md](CONTACT_DEBUG_GUIDE.md)。共通描画はRendering/Debug、2週間制作の実接続はCombatDebugView.cppと接触System。
+
+## シェーダーを起動し直さず調整する
+
+モデル用HLSLの保存時反映・コンパイルエラー表示・安全なPSO交換は [ホットリロードガイド](HOT_RELOAD_GUIDE.md) を参照してください。C++・モデル・Textureの実行中差し替えは未対応です。
+
+## 素材不要の戦闘VFXを配置・調整する
+
+Emitter、時間更新、加算描画、Inspector、Scene/Prefab、複製/Undo、見本と共有シェーダー再読込みは [戦闘VFXガイド](COMBAT_VFX_GUIDE.md) を参照してください。「表示・詳細 → 戦闘VFXの見本を開く」が入口です。
+
+- [Editorのタブ 選択 Project フィルター整理](EDITOR_WORKSPACE_GUIDE.md)
+
+- [C++登録Script 物理 地形制作](SCRIPT_TERRAIN_GUIDE.md)
+
+- [2D UIの作成と描画順](CANVAS_UI_GUIDE.md)
+
+- [ロード FPSの計測と実装の置き場所](PERFORMANCE_GUIDE.md)
+
+- [草原の地形とColliderの使い分け](MEADOW_COLLIDER_GUIDE.md)

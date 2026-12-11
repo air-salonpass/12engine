@@ -1,0 +1,94 @@
+﻿# C++で作った機能をObjectに付ける
+
+## 制作担当の操作
+
+DebugのEditorを開いてHierarchyかSceneからObjectを選ぶ
+Inspectorの `スクリプトを追加` を押すと候補が出る
+表示名 用途 登録IDで検索できる 例えば「回転」や「engine.rotate」で絞り込める
+候補の説明を見てクリックすると 選択中のオブジェクトへ追加される
+追加済みスクリプトの見出しを押すと設定欄を折りたためる
+Hierarchyは上の検索欄で名前とIDを絞り込める 並べ替えるときは検索を解除する
+`回転` はY軸へ毎秒の角度を加える
+`上下移動` は中心の高さ 振幅 周期からY座標を計算する
+数値を変えるとそのObjectだけの設定が変わる
+同じTransformを書き換えるScriptを重ねると後で実行した処理が優先されるため 役割を分けて付ける
+`有効` をOFFにすると値を残して実行を止める
+不要なものは `取り外す` で外す
+エンジンでは編集をUndoで戻せる
+Customize FighterのEditorにはエンジンのUndo履歴をまだ統合していない
+
+Colliderは物理的な形を表すComponent
+RigidBodyは重力と速度で動かすためのComponent
+箱 球 カプセルと移動方式をInspectorで調整する
+Colliderだけなら固定の物として使える
+格闘Playerは専用の移動と戦闘判定を持つため 汎用RigidBodyで二重に動かさない
+赤い攻撃判定と緑のやられ判定は格闘用の別データであり 汎用Colliderを付けるだけでは作られない
+
+## 新しいScriptを実装する手順
+
+入口は `Scripting/BuiltinScripts.cpp`
+`scene_script_registry<scene_registry,scene_entity>` へ型名 表示名 初期値 更新関数を登録する
+登録時の末尾に分類と日本語の説明を指定すると 検索と候補の説明に使われる
+型名はSceneとPrefabに保存されるため 公開後は無断で変更しない
+更新関数の引数はScene 対象Entity 設定JSON 経過秒
+必要なComponentが付いているか確認してから値を操作する
+毎フレームの移動量には経過秒を掛けてPCのFPS差を吸収する
+初期値の数値とboolはInspectorへ自動表示される
+文字列 Object参照 配列 専用Editorは現在の汎用Inspectorでは編集できない
+
+新しいcppをScriptingかゲーム固有のScriptsへ置いてvcxprojのClCompileへ登録する
+登録情報からInspectorの一覧を作るため 機能ごとにInspectorへif文を増やす必要はない
+`Tools/SyncProjectFilters.py` でフィルターを整理してからビルドする
+Scriptの追加はC++の再ビルドが必要
+この仕組み自体は実行中のDLLホットリロードではない
+
+## 更新順と保存
+
+エンジンはNativePreviewのupdateから登録Scriptを更新する
+Customize Fighterはframeworkのupdateからゲーム全体ScriptとObjectのScriptを呼ぶ
+ゲーム本体の戦闘更新は `Scripts/CombatGameScript.cpp` へ分離している
+描画 入力 UI Scene保存 Model読込みはApplicationの用途別cppへ分かれている
+framework.hの宣言とメンバーはまだ残っているため 完全な小規模化まで済んだとは扱わない
+
+`Scripting/EntityFeatures.h` はScriptと汎用ColliderとRigidBodyの保存と復元を共通化する
+エンジンのSceneとPrefab ゲーム側のScene保存から呼ぶ
+Scriptの型が未登録でも型名と設定を保持する
+未登録の処理は実行しないため 対応するcppをビルドへ戻すと再利用できる
+Entityを複製したときは設定も値としてコピーする
+ゲーム側のPrefab作成と汎用Scriptのネット同期は未実装
+オンライン用のStateArchiveへ勝手にComponentが追加される仕組みではない
+オンライン中の設定変更も防いでいる
+
+## 地形制作
+
+エンジンの表示メニューかCustomize Fighterの `Terrain` から地形制作を開く
+`起伏の見本` で生成例を作るか `新しい平地` から始める
+上から見たキャンバスで盛る 削る 高さを揃える なだらかにするを選んで左ドラッグする
+離したときに生成メッシュへ反映する
+地形専用UndoとRedoは1ストローク単位で操作する
+
+`Terrain/TerrainDocument.h` が高さと保存データとメッシュ生成を担当する
+`Terrain/TerrainEditor.h` が操作UIを担当する
+`Terrain/TerrainCollision.h` が中央の足元の接地を担当する
+エンジンとゲームのTerrainIntegration.cppがフレーム境界で描画用モデルを差し替える
+生成するglTFには頂点とPBR材質を含め 外部の地面画像に依存しない
+高さ場はScene全体のデータとして保存する
+Object単位のPrefabには地形全体を入れない
+地形だけの保存先は `resources/generated/EditorTerrain.terrain.json`
+生成メッシュは `resources/generated/EditorTerrain.gltf`
+Sceneを開くと高さから描画データを再生成する
+
+現在は単一の高さ場であり 洞窟 張り出し LOD 材質レイヤー Scene上の直接3Dブラシは未実装
+汎用Colliderの中央接地を補助する方式であり 本格的な斜面滑りや地形との衝突イベントは未実装
+格闘Playerの既存の平面ステージ移動は維持している
+地形の生成ObjectをGizmoやScriptで動かすと高さ場の接地位置は連動しないため 地形自体は専用ツールで編集する
+
+## DebugとReleaseの確認
+
+DebugでScriptの追加 有効切替 数値変更 取り外しを試す
+Objectの複製後に片方だけ数値を変え 元の設定が変わらないことを確認する
+エンジンではUndoとRedo SceneとPrefabの保存と開き直しを試す
+ゲームではSceneの保存と開き直しを試す
+地形を盛って反映し 汎用の箱にColliderとDynamicのRigidBodyを付けて接地を確認する
+Releaseでは保存した機能が動き Editorが表示されないことを確認する
+自動確認はTools/AuthoringTestsが登録 保存 複製 地形の補間と接地を検査する

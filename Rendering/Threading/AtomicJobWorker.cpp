@@ -1,10 +1,12 @@
-#include "AtomicJobWorker.h"
+﻿#include "AtomicJobWorker.h"
 
 #include <utility>
 
 atomic_job_worker::atomic_job_worker()
-	: thread_([this] { run(); })
 {
+    // thread_は宣言順ではmutexやatomicより先に構築される。
+    // メンバー初期化が全て済んだ本体で起動し、未初期化の停止フラグを読ませない。
+    thread_ = std::thread([this] { run(); });
 }
 
 atomic_job_worker::~atomic_job_worker()
@@ -34,13 +36,11 @@ bool atomic_job_worker::submit(job_type job)
 
 void atomic_job_worker::stop()
 {
-	bool expected = false;
-	if (!stop_requested_.compare_exchange_strong(
-		expected, true, std::memory_order_acq_rel, std::memory_order_acquire))
-	{
-		if (thread_.joinable()) thread_.join();
-		return;
-	}
+    // stopは所有側の1スレッドから呼ぶ。join中にjob_mutex_を持ち続けない。
+    {
+        std::lock_guard<std::mutex> lock(job_mutex_);
+        stop_requested_.store(true, std::memory_order_release);
+    }
 	wakeup_.notify_all();
 	if (thread_.joinable()) thread_.join();
 	running_.store(false, std::memory_order_release);

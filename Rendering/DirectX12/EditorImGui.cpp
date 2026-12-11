@@ -1,6 +1,5 @@
-#include "EditorImGui.h"
+﻿#include "EditorImGui.h"
 
-#ifdef USE_IMGUI
 #include "../imgui/imgui.h"
 #include "../imgui/imgui_impl_dx12.h"
 
@@ -39,4 +38,3 @@ void editor_imgui12::shutdown()
 	font_descriptor_ = {};
 	device_.reset();
 }
-#endif

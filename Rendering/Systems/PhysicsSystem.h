@@ -1,7 +1,10 @@
-#pragma once
+﻿#pragma once
 
 #include "../Scene/Entity.h"
+#include "../Terrain/TerrainDocument.h"
 
+#include "../Components/ColliderMeshGeometry.h"
+#include <functional>
 #include <cstdint>
 #include <unordered_map>
 #include <vector>
@@ -46,7 +49,10 @@ class physics_system
 {
 public:
 	void update(scene_registry& scene, float elapsed_seconds);
+    void set_terrain(const terrain_document* terrain) { terrain_=terrain; }
 	void clear();
+    using mesh_source = std::function<const collider_mesh_geometry*(scene_entity)>;
+    void set_mesh_source(mesh_source source) { mesh_source_ = std::move(source); }
 	const std::vector<physics_contact>& contacts() const noexcept { return contacts_; }
 	const std::vector<physics_event>& events() const noexcept { return events_; }
 	// 特定Entityに関係するイベントだけを取り出す。ゲームSystem側の簡単な実装用。
@@ -60,6 +66,8 @@ public:
 		float radius, unsigned int layer_mask) const;
 
 private:
+    mesh_source mesh_source_;
+    const terrain_document* terrain_=nullptr;
 	void simulate(scene_registry& scene, float fixed_delta_seconds);
 	void rebuild_events();
 	static std::uint64_t make_contact_key(scene_entity first, scene_entity second) noexcept;

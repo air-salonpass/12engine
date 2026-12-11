@@ -1,4 +1,6 @@
 #pragma once
+#include "../Components/ColliderMeshGeometry.h"
+#include "../Editor/ModelSelectionBounds.h"
 
 #include "Device.h"
 
@@ -25,6 +27,7 @@ struct gltf_vertex12
 	DirectX::XMFLOAT2 texcoord{};
 	DirectX::XMUINT4 joints{};
 	DirectX::XMFLOAT4 weights{ 1.0f, 0.0f, 0.0f, 0.0f };
+	DirectX::XMFLOAT3 color{ 1.0f, 1.0f, 1.0f };
 };
 
 class gltf_model12
@@ -68,6 +71,7 @@ public:
 		float alpha_cutoff = 0.5f;
 		bool double_sided = false;
 		bool procedural_stone = false;
+        unsigned vegetation_material = 0;
 	};
 
 	struct mesh
@@ -124,6 +128,8 @@ public:
 	explicit gltf_model12(std::shared_ptr<directx12_device> device);
 	~gltf_model12();
 	bool load(const std::string& filename);
+    model_selection_bounds selection_bounds;
+    const collider_mesh_geometry& collision_mesh() const;
 	void update_global_transforms();
 	void animate(std::size_t animation_index, float time, bool loop = true);
 	void sample_animation(std::size_t animation_index, float time, bool loop,
@@ -150,7 +156,7 @@ public:
 private:
 	bool build_gpu_resources();
 	bool upload_buffer(ID3D12GraphicsCommandList* command_list, const void* data,
-		std::size_t size, D3D12_RESOURCE_STATES final_state,
+		std::size_t size,
 		Microsoft::WRL::ComPtr<ID3D12Resource>& destination,
 		Microsoft::WRL::ComPtr<ID3D12Resource>& upload);
 	bool upload_texture(ID3D12GraphicsCommandList* command_list, const std::vector<std::uint8_t>& rgba,
@@ -169,6 +175,7 @@ private:
 
 	std::shared_ptr<directx12_device> device_;
 	tinygltf::Model source_;
+    mutable std::unique_ptr<collider_mesh_geometry> collision_mesh_;
 	std::vector<mesh> meshes_;
 	std::vector<node> nodes_;
 	// Assetの初期姿勢は不変で保持し、EntityごとのPose生成元として共有する。

@@ -1,10 +1,9 @@
-#pragma once
+﻿#pragma once
 
 #include "Device.h"
 
 #include <memory>
 
-#ifdef USE_IMGUI
 // ImGuiのD3D12バックエンドだけを管理する。Win32入力とUI構築はEditor層の責務に分離する。
 class editor_imgui12
 {
@@ -19,4 +18,3 @@ private:
 	descriptor_handle font_descriptor_{};
 	bool initialized_ = false;
 };
-#endif

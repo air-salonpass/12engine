@@ -1,0 +1,31 @@
+<?xml version='1.0' encoding='utf-8'?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003" ToolsVersion="4.0">
+  <ItemGroup>
+    <Filter Include="Application">
+      <UniqueIdentifier>{34AD9437-3B05-5D35-830C-3E491928FBC5}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Rendering">
+      <UniqueIdentifier>{02EAB28B-4ABF-5B55-B12B-124815BC6CEB}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Rendering\imgui">
+      <UniqueIdentifier>{6602B6F8-1D42-579D-B42F-1D40FA0ECB20}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="ContactDebugTests.cpp">
+      <Filter>Application</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\Rendering\imgui\imgui.cpp">
+      <Filter>Rendering\imgui</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\Rendering\imgui\imgui_tables.cpp">
+      <Filter>Rendering\imgui</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\Rendering\imgui\imgui_draw.cpp">
+      <Filter>Rendering\imgui</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\Rendering\imgui\imgui_widgets.cpp">
+      <Filter>Rendering\imgui</Filter>
+    </ClCompile>
+  </ItemGroup>
+</Project>

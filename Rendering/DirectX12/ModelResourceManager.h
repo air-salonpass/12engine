@@ -1,9 +1,9 @@
-#pragma once
+﻿#pragma once
 
 #include "GltfModel.h"
 #include "../Threading/AtomicJobWorker.h"
 
-#include <atomic>
+#include <array>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -20,13 +20,14 @@
 class model_resource_manager12
 {
 public:
+    ~model_resource_manager12() { stop(); }
 	void initialize(std::shared_ptr<directx12_device> device);
 	void insert_loaded(const std::string& filename, std::shared_ptr<gltf_model12> model);
 	bool request(const std::string& filename);
 	std::vector<std::string> update();
 	std::shared_ptr<gltf_model12> find(const std::string& filename) const;
 	void stop();
-	bool loading() const { return job_running_.load(std::memory_order_acquire) || !requests_.empty(); }
+	bool loading() const { return in_flight_ != 0 || !requests_.empty(); }
 	const std::string& last_error() const { return last_error_; }
 
 private:
@@ -35,12 +36,13 @@ private:
 		std::string filename;
 		std::shared_ptr<gltf_model12> model;
 		std::string error;
+        double worker_ms = 0;
 	};
 	void launch_next();
 	static std::string normalized_path(const std::string& filename);
 
 	std::shared_ptr<directx12_device> device_;
-	atomic_job_worker worker_;
+	std::array<atomic_job_worker, 2> workers_;
 	std::unordered_map<std::string, std::shared_ptr<gltf_model12>> resources_;
 	std::unordered_set<std::string> queued_;
 	std::deque<std::string> requests_;
@@ -48,6 +50,7 @@ private:
 	// filename/model/errorは一組の結果なのでatomicへ分割せず、mutexでまとめて公開する。
 	std::deque<completed_load> completed_;
 	// atomicはWorkerの制御状態だけに使う。GPU完了の同期にはD3D12 Fenceを使うこと。
-	std::atomic<bool> job_running_{ false };
+	std::size_t in_flight_ = 0;
+    bool profile_ = false;
 	std::string last_error_;
 };

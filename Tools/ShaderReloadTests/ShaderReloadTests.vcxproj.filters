@@ -1,0 +1,37 @@
+<?xml version='1.0' encoding='utf-8'?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003" ToolsVersion="4.0">
+  <ItemGroup>
+    <Filter Include="Application">
+      <UniqueIdentifier>{34AD9437-3B05-5D35-830C-3E491928FBC5}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Rendering">
+      <UniqueIdentifier>{02EAB28B-4ABF-5B55-B12B-124815BC6CEB}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Rendering\DirectX12">
+      <UniqueIdentifier>{1DE16B7C-311F-59C9-A452-D4281ADA4105}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="ShaderReloadTests.cpp">
+      <Filter>Application</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\Rendering\DirectX12\GltfModel.cpp">
+      <Filter>Rendering\DirectX12</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\Rendering\DirectX12\TinyGltfImplementation.cpp">
+      <Filter>Rendering\DirectX12</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\Rendering\DirectX12\GltfRenderer.cpp">
+      <Filter>Rendering\DirectX12</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\Rendering\DirectX12\Device.cpp">
+      <Filter>Rendering\DirectX12</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\Rendering\DirectX12\CommandQueue.cpp">
+      <Filter>Rendering\DirectX12</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\Rendering\DirectX12\DescriptorAllocator.cpp">
+      <Filter>Rendering\DirectX12</Filter>
+    </ClCompile>
+  </ItemGroup>
+</Project>

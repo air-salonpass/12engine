@@ -1,0 +1,28 @@
+<?xml version='1.0' encoding='utf-8'?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003" ToolsVersion="4.0">
+  <ItemGroup>
+    <Filter Include="Application">
+      <UniqueIdentifier>{34AD9437-3B05-5D35-830C-3E491928FBC5}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Rendering">
+      <UniqueIdentifier>{02EAB28B-4ABF-5B55-B12B-124815BC6CEB}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Rendering\Scripting">
+      <UniqueIdentifier>{A888D33F-0AEE-595C-A5DC-F285E47DBDC0}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Rendering\Systems">
+      <UniqueIdentifier>{1596B184-609B-5F97-A6D5-885B1748AE72}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="AuthoringTests.cpp">
+      <Filter>Application</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\Rendering\Scripting\BuiltinScripts.cpp">
+      <Filter>Rendering\Scripting</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\Rendering\Systems\PhysicsSystem.cpp">
+      <Filter>Rendering\Systems</Filter>
+    </ClCompile>
+  </ItemGroup>
+</Project>

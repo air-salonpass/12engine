@@ -103,18 +103,6 @@ namespace
 		for (int i = 0; i < count; ++i) output[i] = read_uint_component(source + step * i, accessor.componentType);
 	}
 
-	void resource_barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* resource,
-		D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
-	{
-		D3D12_RESOURCE_BARRIER barrier{};
-		barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-		barrier.Transition.pResource = resource;
-		barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-		barrier.Transition.StateBefore = before;
-		barrier.Transition.StateAfter = after;
-		list->ResourceBarrier(1, &barrier);
-	}
-
 	bool decode_wic_image(const tinygltf::Model& model, const tinygltf::Image& image,
 		const std::filesystem::path& base_directory, std::vector<std::uint8_t>& rgba,
 		UINT& width, UINT& height)
@@ -183,6 +171,7 @@ gltf_model12::~gltf_model12()
 bool gltf_model12::load(const std::string& filename)
 {
 	loaded_ = false;
+    collision_mesh_.reset();
 	error_.clear();
 	filename_ = filename;
 	release_mesh_descriptors();
@@ -202,6 +191,7 @@ bool gltf_model12::load(const std::string& filename)
 		return false;
 	}
 	default_scene_ = source_.defaultScene >= 0 ? source_.defaultScene : 0;
+	selection_bounds.load(source_);
 	read_nodes();
 	read_skins();
 	read_animations();
@@ -210,12 +200,55 @@ bool gltf_model12::load(const std::string& filename)
 	return loaded_;
 }
 
+const collider_mesh_geometry& gltf_model12::collision_mesh() const
+{
+    if (collision_mesh_) return *collision_mesh_;
+    auto mesh = std::make_unique<collider_mesh_geometry>();
+    std::vector<XMFLOAT3> points;
+    // COLLIDER_MESH Node変換まで適用した静止三角形を必要になったときだけ生成する
+    constexpr size_t triangle_limit = 8192;
+    for (const auto& node : nodes_) {
+        if (node.mesh < 0 || node.skin >= 0 || size_t(node.mesh) >= source_.meshes.size()) continue;
+        const auto matrix = XMLoadFloat4x4(&node.global_transform);
+        for (const auto& primitive : source_.meshes[node.mesh].primitives) {
+            const auto position = primitive.attributes.find("POSITION");
+            if (primitive.indices < 0 || position == primitive.attributes.end() ||
+                (primitive.mode != -1 && primitive.mode != TINYGLTF_MODE_TRIANGLES)) continue;
+            const auto& indices = source_.accessors.at(primitive.indices);
+            const auto vertex_count = source_.accessors.at(position->second).count;
+            if (mesh->faces.size() + indices.count / 3 > triangle_limit) {
+                mesh->faces.clear();
+                collision_mesh_ = std::move(mesh);
+                return *collision_mesh_;
+            }
+            for (size_t i = 0; i + 2 < indices.count; i += 3) {
+                std::array<XMFLOAT3, 3> face{};
+                bool valid = true;
+                for (size_t j = 0; j < 3; ++j) {
+                    const auto index = read_uint_component(element_address(source_, indices, i + j), indices.componentType);
+                    if (index >= vertex_count) { valid = false; break; }
+                    read_float_vector(source_, position->second, index, &face[j].x, 3);
+                    XMStoreFloat3(&face[j], XMVector3TransformCoord(XMLoadFloat3(&face[j]), matrix));
+                }
+                if (!valid) continue;
+                const auto a = XMLoadFloat3(&face[0]), b = XMLoadFloat3(&face[1]), c = XMLoadFloat3(&face[2]);
+                if (XMVectorGetX(XMVector3LengthSq(XMVector3Cross(b-a,c-a))) < 1e-14f) continue;
+                mesh->faces.push_back(face);
+                points.insert(points.end(), face.begin(), face.end());
+            }
+        }
+    }
+    if (!points.empty()) BoundingBox::CreateFromPoints(mesh->bounds, points.size(), points.data(), sizeof(XMFLOAT3));
+    collision_mesh_ = std::move(mesh);
+    return *collision_mesh_;
+}
+
 bool gltf_model12::build_gpu_resources()
 {
 	ComPtr<ID3D12CommandAllocator> allocator;
 	ComPtr<ID3D12GraphicsCommandList> command_list;
-	if (FAILED(device_->get()->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocator.GetAddressOf()))) ||
-		FAILED(device_->get()->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+	if (FAILED(device_->get()->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY, IID_PPV_ARGS(allocator.GetAddressOf()))) ||
+		FAILED(device_->get()->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, allocator.Get(), nullptr,
 			IID_PPV_ARGS(command_list.GetAddressOf())))) return false;
 
 	std::vector<ComPtr<ID3D12Resource>> uploads;
@@ -245,6 +278,7 @@ bool gltf_model12::build_gpu_resources()
 				read_attribute("TANGENT", &vertex.tangent.x, 4);
 				read_attribute("TEXCOORD_0", &vertex.texcoord.x, 2);
 				read_attribute("WEIGHTS_0", &vertex.weights.x, 4);
+				read_attribute("COLOR_0", &vertex.color.x, 3);
 				const auto joints_it = source_primitive.attributes.find("JOINTS_0");
 				if (joints_it != source_primitive.attributes.end())
 					read_uint_vector(source_, joints_it->second, vertex_index, &vertex.joints.x, 4);
@@ -308,10 +342,8 @@ bool gltf_model12::build_gpu_resources()
 			ComPtr<ID3D12Resource> vertex_upload;
 			ComPtr<ID3D12Resource> index_upload;
 			if (!upload_buffer(command_list.Get(), vertices.data(), vertices.size() * sizeof(gltf_vertex12),
-				D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
 				target.vertex_buffer, vertex_upload) ||
-				!upload_buffer(command_list.Get(), indices.data(), indices.size() * sizeof(std::uint32_t),
-					D3D12_RESOURCE_STATE_INDEX_BUFFER, target.index_buffer, index_upload)) return false;
+				!upload_buffer(command_list.Get(), indices.data(), indices.size() * sizeof(std::uint32_t), target.index_buffer, index_upload)) return false;
 			uploads.push_back(vertex_upload);
 			uploads.push_back(index_upload);
 			target.vertex_view.BufferLocation = target.vertex_buffer->GetGPUVirtualAddress();
@@ -321,12 +353,23 @@ bool gltf_model12::build_gpu_resources()
 			target.index_view.SizeInBytes = static_cast<UINT>(indices.size() * sizeof(std::uint32_t));
 			target.index_view.Format = DXGI_FORMAT_R32_UINT;
 
+            // PERF_MESHLET_BUILD 対応しないGPUでは頂点とIndexの通常描画だけを準備する
+            if (device_->supported_features().mesh_shader == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED) continue;
+            // PERF_TERRAIN_GRASS 草は小さな葉をまとめて通常描画する
+            // 追加のMeshlet生成と転送を省き 地形を塗るたびのCPU負荷を抑える
+            if (target.material>=0 && size_t(target.material)<source_.materials.size() &&
+                source_.materials[target.material].extras.Has("jisaku_grass")) continue;
+
 			// 1 Meshletを最大64頂点・126三角形へ分割する。静的／スキンモデル共通の入力形式。
 			std::vector<primitive::meshlet> meshlets;
 			std::vector<std::uint32_t> meshlet_vertices;
 			std::vector<std::uint32_t> meshlet_triangles;
 			primitive::meshlet current{};
-			std::vector<std::uint32_t> local_vertices;
+            std::vector<std::uint32_t> local_vertices;
+            local_vertices.reserve(64);
+            // PERF_MESHLET_BUILD 各頂点のローカル番号を直接参照し 三角形ごとの線形探索を減らす
+            constexpr std::uint8_t unmapped = 0xff;
+            std::vector<std::uint8_t> local_index(vertices.size(), unmapped);
 			auto flush_meshlet = [&]()
 			{
 				if (!current.triangle_count) return;
@@ -336,6 +379,7 @@ bool gltf_model12::build_gpu_resources()
 				current.vertex_offset += current.vertex_count;
 				current.triangle_offset += current.triangle_count;
 				current.vertex_count = current.triangle_count = 0;
+                for (const auto vertex : local_vertices) local_index[vertex] = unmapped;
 				local_vertices.clear();
 			};
 			for (std::size_t triangle = 0; triangle + 2 < indices.size(); triangle += 3)
@@ -343,14 +387,20 @@ bool gltf_model12::build_gpu_resources()
 				std::uint32_t global[3]{ indices[triangle], indices[triangle + 1], indices[triangle + 2] };
 				std::uint32_t new_vertices = 0;
 				for (std::uint32_t index : global)
-					if (std::find(local_vertices.begin(), local_vertices.end(), index) == local_vertices.end()) ++new_vertices;
+					{
+                        if (index >= local_index.size()) return false;
+                        if (local_index[index] == unmapped) ++new_vertices;
+                    }
 				if (current.triangle_count >= 126 || local_vertices.size() + new_vertices > 64) flush_meshlet();
 				std::uint32_t local[3]{};
 				for (int corner = 0; corner < 3; ++corner)
 				{
-					auto found = std::find(local_vertices.begin(), local_vertices.end(), global[corner]);
-					if (found == local_vertices.end()) { local_vertices.push_back(global[corner]); local[corner] = static_cast<std::uint32_t>(local_vertices.size() - 1); }
-					else local[corner] = static_cast<std::uint32_t>(found - local_vertices.begin());
+                    auto& index = local_index[global[corner]];
+                    if (index == unmapped) {
+                        index = static_cast<std::uint8_t>(local_vertices.size());
+                        local_vertices.push_back(global[corner]);
+                    }
+                    local[corner] = index;
 				}
 				meshlet_triangles.push_back(local[0] | (local[1] << 10) | (local[2] << 20));
 				++current.triangle_count;
@@ -359,14 +409,10 @@ bool gltf_model12::build_gpu_resources()
 			if (!meshlets.empty())
 			{
 				ComPtr<ID3D12Resource> meshlet_upload, vertex_index_upload, triangle_upload;
-				const auto shader_resource = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-				if (upload_buffer(command_list.Get(), meshlets.data(), meshlets.size() * sizeof(primitive::meshlet),
-					shader_resource, target.meshlet_buffer, meshlet_upload) &&
-					upload_buffer(command_list.Get(), meshlet_vertices.data(), meshlet_vertices.size() * sizeof(std::uint32_t),
-						shader_resource, target.meshlet_vertex_indices, vertex_index_upload) &&
-					upload_buffer(command_list.Get(), meshlet_triangles.data(), meshlet_triangles.size() * sizeof(std::uint32_t),
-						shader_resource, target.meshlet_triangles, triangle_upload))
-				{
+				if (!upload_buffer(command_list.Get(), meshlets.data(), meshlets.size() * sizeof(primitive::meshlet), target.meshlet_buffer, meshlet_upload) ||
+					!upload_buffer(command_list.Get(), meshlet_vertices.data(), meshlet_vertices.size() * sizeof(std::uint32_t), target.meshlet_vertex_indices, vertex_index_upload) ||
+					!upload_buffer(command_list.Get(), meshlet_triangles.data(), meshlet_triangles.size() * sizeof(std::uint32_t), target.meshlet_triangles, triangle_upload)) return false;
+                {
 					uploads.push_back(meshlet_upload); uploads.push_back(vertex_index_upload); uploads.push_back(triangle_upload);
 					target.meshlet_count = static_cast<std::uint32_t>(meshlets.size());
 					auto create_srv = [&](ID3D12Resource* resource, UINT elements, UINT stride, descriptor_handle& handle)
@@ -393,8 +439,11 @@ bool gltf_model12::build_gpu_resources()
 	}
 	if (FAILED(command_list->Close())) return false;
 	ID3D12CommandList* lists[]{ command_list.Get() };
-	const std::uint64_t fence = device_->graphics_queue().execute(lists, _countof(lists));
-	return device_->graphics_queue().wait(fence);
+	// PERF_COPY_QUEUE 新規ResourceはCOMMONからCopyで昇格し 完了後にCOMMONへ戻る
+    // WorkerはFence完了までUploadとAllocatorを保持する 描画側には完了済みだけを渡す
+    auto& queue = device_->copy_queue();
+    const auto fence = queue.execute(lists, _countof(lists));
+    return fence != 0 && queue.wait(fence);
 }
 
 bool gltf_model12::upload_texture(ID3D12GraphicsCommandList* command_list,
@@ -414,7 +463,7 @@ bool gltf_model12::upload_texture(ID3D12GraphicsCommandList* command_list,
 	default_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 	default_heap.CreationNodeMask = default_heap.VisibleNodeMask = 1;
 	if (FAILED(device_->get()->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE,
-		&texture_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+		&texture_desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
 		IID_PPV_ARGS(destination.resource.GetAddressOf())))) return false;
 
 	D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
@@ -450,8 +499,6 @@ bool gltf_model12::upload_texture(ID3D12GraphicsCommandList* command_list,
 	target.pResource = destination.resource.Get();
 	target.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
 	command_list->CopyTextureRegion(&target, 0, 0, 0, &source, nullptr);
-	resource_barrier(command_list, destination.resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
-		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 	destination.srv = device_->shader_descriptors().allocate();
 	if (!destination.srv.valid()) return false;
 	D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
@@ -504,7 +551,13 @@ void gltf_model12::read_materials()
 		target.alpha_cutoff = static_cast<float>(source.alphaCutoff);
 		target.double_sided = source.doubleSided;
 		// 石の見本は画像を使わず、明示した材質だけワールド座標の手続き模様を有効にする。
-		target.procedural_stone = source.extras.Has("jisaku_stone") && source.extras.Get("jisaku_stone").IsBool() &&
+		if (source.extras.Has("jisaku_meadow") && source.extras.Get("jisaku_meadow").IsBool() && source.extras.Get("jisaku_meadow").Get<bool>())
+            target.vegetation_material = 128;
+        if (source.extras.Has("jisaku_grass") && source.extras.Get("jisaku_grass").IsBool() && source.extras.Get("jisaku_grass").Get<bool>())
+            target.vegetation_material = 256;
+        if (source.extras.Has("jisaku_terrain") && source.extras.Get("jisaku_terrain").IsBool() && source.extras.Get("jisaku_terrain").Get<bool>())
+            target.vegetation_material |= 512;
+        target.procedural_stone = source.extras.Has("jisaku_stone") && source.extras.Get("jisaku_stone").IsBool() &&
 			source.extras.Get("jisaku_stone").Get<bool>();
 		if (source.emissiveFactor.size() == 3)
 			target.emissive = { static_cast<float>(source.emissiveFactor[0]), static_cast<float>(source.emissiveFactor[1]),
@@ -546,7 +599,7 @@ void gltf_model12::release_mesh_descriptors()
 }
 
 bool gltf_model12::upload_buffer(ID3D12GraphicsCommandList* command_list, const void* data,
-	std::size_t size, D3D12_RESOURCE_STATES final_state, ComPtr<ID3D12Resource>& destination,
+	std::size_t size, ComPtr<ID3D12Resource>& destination,
 	ComPtr<ID3D12Resource>& upload)
 {
 	if (!data || size == 0 || size > UINT64_MAX) return false;
@@ -564,7 +617,7 @@ bool gltf_model12::upload_buffer(ID3D12GraphicsCommandList* command_list, const 
 	D3D12_HEAP_PROPERTIES upload_heap = default_heap;
 	upload_heap.Type = D3D12_HEAP_TYPE_UPLOAD;
 	if (FAILED(device_->get()->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &desc,
-		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(destination.GetAddressOf()))) ||
+		D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(destination.GetAddressOf()))) ||
 		FAILED(device_->get()->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &desc,
 			D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(upload.GetAddressOf())))) return false;
 	void* mapped = nullptr;
@@ -573,7 +626,6 @@ bool gltf_model12::upload_buffer(ID3D12GraphicsCommandList* command_list, const 
 	std::memcpy(mapped, data, size);
 	upload->Unmap(0, nullptr);
 	command_list->CopyBufferRegion(destination.Get(), 0, upload.Get(), 0, size);
-	resource_barrier(command_list, destination.Get(), D3D12_RESOURCE_STATE_COPY_DEST, final_state);
 	return true;
 }
 

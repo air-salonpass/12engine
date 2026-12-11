@@ -1,4 +1,4 @@
-#include "../../Rendering/Systems/MenuGamepadNavigation.h"
+﻿#include "../../Rendering/Systems/MenuGamepadNavigation.h"
 #include "../../Rendering/imgui/imgui_internal.h"
 #include <iostream>
 #include <stdexcept>
@@ -10,7 +10,7 @@ int main()
     try
     {
         auto& io=ImGui::GetIO(); io.DisplaySize=ImVec2(1280,720); io.DeltaTime=1.0f/60; io.IniFilename=nullptr;
-        for (int i=0;i<ImGuiKey_COUNT;++i) io.KeyMap[i]=i;
+
         unsigned char* pixels; int width,height; io.Fonts->GetTexDataAsRGBA32(&pixels,&width,&height);
         engine_ui::menu_pad pad; pad.connected=true;
         ImGuiID first=0,second=0; bool pressed=false,initial=true; float volume=.5f;
@@ -37,12 +37,12 @@ int main()
         pad.accept=true; frame(); pad.accept=false; frame();
         pad.right=true; for (int i=0;i<20;++i) frame(); pad.right=false; frame();
         require(volume>.5f,"gamepad adjusts actual ImGui slider");
-        pad.accept=true; engine_ui::apply_menu_gamepads(&pad,1,true,true,true);
-        require(io.NavInputs[ImGuiNavInput_Activate]==0,"screen transition blocks held accept");
-        engine_ui::apply_menu_gamepads(&pad,1,true,false,false);
-        require(io.NavInputs[ImGuiNavInput_Activate]==0,"inactive window cannot activate UI");
-        engine_ui::apply_menu_gamepads(&pad,1,false,true,false);
-        require(!(io.ConfigFlags & ImGuiConfigFlags_NavEnableGamepad) && io.NavInputs[ImGuiNavInput_Activate]==0,"combat disables menu navigation");
+        pad.accept=true; frame(true,true,true);
+        require(!ImGui::IsKeyDown(ImGuiKey_GamepadFaceDown),"screen transition blocks held accept");
+        frame(true,false,false);
+        require(!ImGui::IsKeyDown(ImGuiKey_GamepadFaceDown),"inactive window cannot activate UI");
+        frame(false,true,false);
+        require(!(io.ConfigFlags & ImGuiConfigFlags_NavEnableGamepad) && !ImGui::IsKeyDown(ImGuiKey_GamepadFaceDown),"combat disables menu navigation");
         ImGui::DestroyContext(); std::cout<<"PASS menu navigation: selection / activation / slider / held / focus / combat\n"; return 0;
     }
     catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; ImGui::DestroyContext(); return 1; }

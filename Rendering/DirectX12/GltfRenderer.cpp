@@ -33,9 +33,9 @@ TextureCube diffuse_iem:register(t5); TextureCube specular_pmrem:register(t6); T
 SamplerState material_sampler:register(s0);
 SamplerState environment_sampler:register(s1);
 struct VSInput { float3 position:POSITION; float3 normal:NORMAL; float4 tangent:TANGENT;
- float2 texcoord:TEXCOORD; uint4 joints:JOINTS; float4 weights:WEIGHTS; };
+ float2 texcoord:TEXCOORD; uint4 joints:JOINTS; float4 weights:WEIGHTS; float3 color:COLOR0; };
 struct VSOutput { float4 position:SV_POSITION; float3 normal:NORMAL; float3 tangent:TANGENT;
- float tangent_sign:TANGENT1; float2 uv:TEXCOORD; float3 view_position:TEXCOORD1; float3 world_position:TEXCOORD2; };
+ float tangent_sign:TANGENT1; float2 uv:TEXCOORD; float3 view_position:TEXCOORD1; float3 world_position:TEXCOORD2; float3 color:COLOR0; };
 struct PSOutput { float4 color:SV_TARGET0; float4 normal:SV_TARGET1; };
 VSOutput VSMain(VSInput input) {
  float4 p=float4(input.position,1); float3 n=input.normal; float3 t=input.tangent.xyz;
@@ -46,7 +46,7 @@ VSOutput VSMain(VSInput input) {
  // 法線は逆転置行列で変換する。壁などの非一様Scaleで照明が歪むことを防ぐ。
  o.normal=normalize(mul(mul(n,(float3x3)normal_world),(float3x3)view));
  o.tangent=mul(mul(t,(float3x3)world),(float3x3)view);
- o.tangent_sign=input.tangent.w*(determinant((float3x3)world)<0?-1:1); o.uv=input.texcoord;
+ o.tangent_sign=input.tangent.w*(determinant((float3x3)world)<0?-1:1); o.uv=input.texcoord; o.color=input.color;
  o.view_position=vp.xyz; o.world_position=wp.xyz; return o;
 }
 // 影用には色を出力せず、MASK材質の穴だけを通常表示と同じAlpha Cutoffで判定する。
@@ -67,7 +67,7 @@ float stone_noise(float3 p) {
  return lerp(lerp(a,b,f.y),lerp(c,d,f.y),f.z);
 }
 PSOutput PSMain(VSOutput input, bool front_face:SV_IsFrontFace) {
- uint flags=(uint)roughness_flags.y; float4 base=base_color_factor;
+ uint flags=(uint)roughness_flags.y; float4 base=base_color_factor; base.rgb*=input.color;
  if((flags&1)!=0) { float4 tex=base_color_texture.Sample(material_sampler,input.uv); base*=float4(pow(tex.rgb,2.2),tex.a); }
  if((uint)roughness_flags.z==1 && base.a<roughness_flags.w) discard;
  float metallic=emissive_metallic.w; float roughness=roughness_flags.x;
@@ -80,11 +80,52 @@ PSOutput PSMain(VSOutput input, bool front_face:SV_IsFrontFace) {
   base.rgb*=lerp(0.88,1.10,coarse)*lerp(1,lerp(0.9,1.08,grain),detail_fade);
   roughness=saturate(roughness+(grain-0.5)*0.12);
  }
+ // TERRAIN_GRASS 広い色むらと細かい粒を分け 遠景では細部を弱める
+ if ((flags & 384u) != 0) {
+  float3 p=input.world_position;
+  float patch=stone_noise(p*0.11);
+  float grain=stone_noise(p*5.0);
+  float fade=saturate(1-length(fwidth(p))*5);
+  float slope=1-abs(normalize(mul(input.normal,(float3x3)inverse_view)).y);
+  if ((flags & 128u) != 0) {
+   base.rgb *= lerp(float3(.65,.71,.53),float3(1.27,1.25,.85),patch);
+   base.rgb = lerp(base.rgb,base.rgb*float3(.83,.69,.58)*lerp(.75,1.16,patch),saturate((slope-.08)*4));
+  } else base.rgb *= lerp(float3(.65,.78,.57),float3(1.36,1.21,.86),patch);
+  base.rgb *= lerp(1,lerp(.80,1.18,grain),fade);
+ }
+ // TERRAIN_WETNESS 地形の窪みと平らな場所の濡れを強める
+ // 濡れた土は暗くなり 粗さを下げて太陽と空の反射を出す
+ float puddle=0;
+ if ((flags & 512u) != 0 && weather.w > .001) {
+  float3 up=normalize(mul(input.normal,(float3x3)inverse_view));
+  float patch=stone_noise(input.world_position*float3(.36,.12,.36));
+  float sheen=smoothstep(.36,.85,weather.w*(.67+.61*patch))*smoothstep(.78,.98,up.y);
+  base.rgb*=1-weather.w*(.24+.22*patch);
+  roughness=lerp(roughness,.22,weather.w*.55);
+  float fill=weather.w*ground_color_intensity.w;
+  float border=.29-fill*.23;
+  puddle=smoothstep(border,border+.025,input.uv.x+(patch-.5)*.025)*smoothstep(.34,.68,fill);
+  roughness=lerp(roughness,.095,sheen*.88);
+  roughness=lerp(roughness,.055,puddle);
+  base.rgb*=1-puddle*.34;
+ }
  roughness=clamp(roughness,0.045,1); metallic=saturate(metallic);
  float3 n=normalize(input.normal);
  if((flags&4)!=0) { float3 t=normalize(input.tangent-n*dot(n,input.tangent)); float3 b=cross(n,t)*input.tangent_sign;
   float3 map=normal_texture.Sample(material_sampler,input.uv).xyz*2-1; n=normalize(map.x*t+map.y*b+map.z*n); }
- if(!front_face && scene_padding.y>0.5) n=-n;
+ if(!front_face && scene_padding.y>0.5 && (flags&256u)==0) n=-n;
+ // TERRAIN_PUDDLES 水面の向きに寄せて空を反射する 雨の間は水面に小さな波紋を出す
+ if(puddle>.001) {
+  float2 tile=input.world_position.xz*1.6;
+  float seed=stone_hash(float3(floor(tile),0));
+  float2 offset=frac(tile)-.5;
+  float radius=length(offset);
+  float phase=frac(weather.z*(.95+seed*.65)+seed);
+  float wave=sin((radius-phase*.60)*87)*saturate(1-abs(radius-phase*.60)*10);
+  float ripple=wave*(1-phase)*weather.y*.055*saturate(1-length(fwidth(tile)));
+  float3 water_n=normalize(float3(offset.x*ripple,1,offset.y*ripple));
+  n=normalize(lerp(n,mul(water_n,(float3x3)view),puddle));
+ }
  float ao=(flags&8)!=0?occlusion_texture.Sample(material_sampler,input.uv).r:1;
  float3 emissive=emissive_metallic.rgb;
  if((flags&16)!=0) emissive*=pow(emissive_texture.Sample(material_sampler,input.uv).rgb,2.2);
@@ -97,6 +138,8 @@ PSOutput PSMain(VSOutput input, bool front_face:SV_IsFrontFace) {
  float3 f0=lerp(float3(0.04,0.04,0.04),base.rgb,metallic); float3 fresnel=f0+(1-f0)*pow(1-vh,5);
  float3 specular=d*geometry*fresnel/max(4*nv*nl,0.001); float3 diffuse=(1-fresnel)*(1-metallic)*base.rgb/3.14159265;
  // 空と地面からの間接光を、面の向きと粗さに応じて近似する。外部HDRIが無くても金属が黒くならない。
+ // 厚い雨雲の下では水面へ映る直射光も弱める
+ if ((flags&512u)!=0) specular*=lerp(1,.18,weather.y*weather.w);
  float3 n_world=normalize(mul(n,(float3x3)inverse_view));
  float3 reflection_world=normalize(mul(reflect(-v,n),(float3x3)inverse_view));
  float3 rough_fresnel=f0+(max(float3(1-roughness,1-roughness,1-roughness),f0)-f0)*pow(1-nv,5);
@@ -111,13 +154,15 @@ PSOutput PSMain(VSOutput input, bool front_face:SV_IsFrontFace) {
   float3 ibl=(kd*base.rgb*irradiance+prefiltered*(rough_fresnel*brdf.x+brdf.y))*ao*environment_parameters.x;
   ambient+=ibl;
  }
+ float pool_fresnel=.075+.62*pow(1-nv,4);
+ ambient=lerp(ambient,ambient*.46+procedural_environment(reflection_world)*pool_fresnel,puddle);
  float shadow=scene_padding.x>0.5?1:sunlight_visibility(input.world_position,n_world);
  float3 color=(diffuse+specular)*nl*sun_color_intensity.rgb*sun_color_intensity.a*shadow+
   ambient+emissive;
  PSOutput o; o.color=float4(color,base.a); o.normal=float4(n*0.5+0.5,1); return o;
 })";
 
-	bool compile_shader(const char* entry, const char* target, ComPtr<ID3DBlob>& bytecode)
+	bool compile_shader(const std::string& source, std::string& diagnostics, const char* entry, const char* target, ComPtr<ID3DBlob>& bytecode)
 	{
 		ComPtr<ID3DBlob> errors;
 		const UINT flags =
@@ -126,8 +171,10 @@ PSOutput PSMain(VSOutput input, bool front_face:SV_IsFrontFace) {
 #else
 			D3DCOMPILE_OPTIMIZATION_LEVEL3;
 #endif
-		return SUCCEEDED(D3DCompile(shader_source.c_str(), shader_source.size(), "GltfRenderer12", nullptr,
-			nullptr, entry, target, flags, 0, bytecode.GetAddressOf(), errors.GetAddressOf()));
+		const HRESULT hr = D3DCompile(source.c_str(), source.size(), "Model.hlsl", nullptr,
+			nullptr, entry, target, flags, 0, bytecode.GetAddressOf(), errors.GetAddressOf());
+		if (errors) diagnostics.append(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize());
+		return SUCCEEDED(hr);
 	}
 	std::size_t align_cb(std::size_t bytes) { return (bytes + 255u) & ~std::size_t(255u); }
 
@@ -180,6 +227,27 @@ bool gltf_renderer12::initialize(std::shared_ptr<directx12_device> device)
 	initialization_error_ = 0;
 	device_ = std::move(device);
 	if (!device_) { initialization_error_ = 1; return false; }
+	std::string diagnostics;
+    // PERF_SHADER_STARTUP 有効な外部HLSLがあれば先に使い PSOの二重構築を避ける
+    std::ifstream external("Shaders/HotReload/Model.hlsl", std::ios::binary);
+    const std::string source((std::istreambuf_iterator<char>(external)), std::istreambuf_iterator<char>());
+    if ((source.empty() || !reload_shader(source, diagnostics)) && !create_pipelines(shader_source, diagnostics))
+        return false;
+
+	D3D12_HEAP_PROPERTIES heap{}; heap.Type=D3D12_HEAP_TYPE_UPLOAD; heap.CreationNodeMask=heap.VisibleNodeMask=1;
+	D3D12_RESOURCE_DESC buffer{}; buffer.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
+	buffer.Width=upload_bytes_per_frame*directx12_renderer::frame_count; buffer.Height=1; buffer.DepthOrArraySize=1;
+	buffer.MipLevels=1; buffer.SampleDesc.Count=1; buffer.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	if (FAILED(device_->get()->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&buffer,
+		D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,IID_PPV_ARGS(upload_buffer_.GetAddressOf())))) { initialization_error_ = 6; return false; }
+	D3D12_RANGE no_read{0,0};
+	if (FAILED(upload_buffer_->Map(0,&no_read,reinterpret_cast<void**>(&mapped_upload_)))) { initialization_error_ = 7; return false; }
+	if (!create_fallback_texture()) { initialization_error_ = 8; return false; }
+	return true;
+}
+
+bool gltf_renderer12::create_pipelines(const std::string& source, std::string& diagnostics)
+{
 	D3D12_ROOT_PARAMETER parameters[12]{};
 	for (UINT index = 0; index < 2; ++index) {
 		parameters[index].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
@@ -234,14 +302,15 @@ bool gltf_renderer12::initialize(std::shared_ptr<directx12_device> device)
 			IID_PPV_ARGS(root_signature_.GetAddressOf())))) { initialization_error_ = 2; return false; }
 
 	ComPtr<ID3DBlob> vs, ps;
-	if (!compile_shader("VSMain", "vs_5_1", vs)) { initialization_error_ = 3; return false; }
-	if (!compile_shader("PSMain", "ps_5_1", ps)) { initialization_error_ = 4; return false; }
+	if (!compile_shader(source, diagnostics, "VSMain", "vs_5_1", vs)) { initialization_error_ = 3; return false; }
+	if (!compile_shader(source, diagnostics, "PSMain", "ps_5_1", ps)) { initialization_error_ = 4; return false; }
 	const D3D12_INPUT_ELEMENT_DESC layout[] = {
 		{"POSITION",0,DXGI_FORMAT_R32G32B32_FLOAT,0,offsetof(gltf_vertex12,position),D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0},
 		{"NORMAL",0,DXGI_FORMAT_R32G32B32_FLOAT,0,offsetof(gltf_vertex12,normal),D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0},
 		{"TANGENT",0,DXGI_FORMAT_R32G32B32A32_FLOAT,0,offsetof(gltf_vertex12,tangent),D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0},
 		{"TEXCOORD",0,DXGI_FORMAT_R32G32_FLOAT,0,offsetof(gltf_vertex12,texcoord),D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0},
 		{"JOINTS",0,DXGI_FORMAT_R32G32B32A32_UINT,0,offsetof(gltf_vertex12,joints),D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0},
+		{"COLOR",0,DXGI_FORMAT_R32G32B32_FLOAT,0,offsetof(gltf_vertex12,color),D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0},
 		{"WEIGHTS",0,DXGI_FORMAT_R32G32B32A32_FLOAT,0,offsetof(gltf_vertex12,weights),D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0},
 	};
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC pipeline{};
@@ -277,7 +346,7 @@ bool gltf_renderer12::initialize(std::shared_ptr<directx12_device> device)
 		IID_PPV_ARGS(alpha_pipeline_state_.GetAddressOf())))) { initialization_error_ = 10; return false; }
 	// 深度専用PSOは通常頂点経路を使うため、Mesh Shader非対応GPUでも同じ影を描ける。
 	ComPtr<ID3DBlob> shadow_ps;
-	if (!compile_shader("PSShadow", "ps_5_1", shadow_ps)) { initialization_error_ = 11; return false; }
+	if (!compile_shader(source, diagnostics, "PSShadow", "ps_5_1", shadow_ps)) { initialization_error_ = 11; return false; }
 	auto shadow_pipeline = pipeline;
 	shadow_pipeline.PS = { shadow_ps->GetBufferPointer(), shadow_ps->GetBufferSize() };
 	shadow_pipeline.NumRenderTargets = 0;
@@ -322,8 +391,13 @@ bool gltf_renderer12::initialize(std::shared_ptr<directx12_device> device)
 		mesh_root_desc.pStaticSamplers = samplers;
 		ComPtr<ID3DBlob> mesh_serialized;
 		const auto mesh_bytecode = load_shader_binary(L"GltfMeshMS.cso");
+        const auto mesh_pixel = load_shader_binary(L"GltfMeshPS.cso");
+        const auto built_source = load_shader_binary(L"GltfMeshPS.source.hlsl");
+        // PERF_MESH_SHADER Hot Reloadでソースが変わった場合は古いPSを混ぜず通常描画へ戻す
+        const bool matching_source = built_source.size() == source.size() &&
+            std::memcmp(built_source.data(), source.data(), source.size()) == 0;
 		ComPtr<ID3D12Device2> device2;
-		if (!mesh_bytecode.empty() && SUCCEEDED(device_->get()->QueryInterface(IID_PPV_ARGS(device2.GetAddressOf()))) &&
+		if (!mesh_bytecode.empty() && !mesh_pixel.empty() && matching_source && SUCCEEDED(device_->get()->QueryInterface(IID_PPV_ARGS(device2.GetAddressOf()))) &&
 			SUCCEEDED(D3D12SerializeRootSignature(&mesh_root_desc, D3D_ROOT_SIGNATURE_VERSION_1,
 				mesh_serialized.GetAddressOf(), errors.ReleaseAndGetAddressOf())) &&
 			SUCCEEDED(device_->get()->CreateRootSignature(0, mesh_serialized->GetBufferPointer(), mesh_serialized->GetBufferSize(),
@@ -332,7 +406,7 @@ bool gltf_renderer12::initialize(std::shared_ptr<directx12_device> device)
 			mesh_pipeline_stream stream{};
 			stream.root.value = mesh_root_signature_.Get();
 			stream.mesh.value = { mesh_bytecode.data(), mesh_bytecode.size() };
-			stream.pixel.value = { ps->GetBufferPointer(), ps->GetBufferSize() };
+			stream.pixel.value = { mesh_pixel.data(), mesh_pixel.size() };
 			stream.blend.value = pipeline.BlendState;
 			// Mesh Shader PSOはまずOPAQUE・片面材質に限定し、特殊材質は通常PSOへ戻す。
 			stream.blend.value.RenderTarget[0].BlendEnable = FALSE;
@@ -361,15 +435,28 @@ bool gltf_renderer12::initialize(std::shared_ptr<directx12_device> device)
 		}
 	}
 
-	D3D12_HEAP_PROPERTIES heap{}; heap.Type=D3D12_HEAP_TYPE_UPLOAD; heap.CreationNodeMask=heap.VisibleNodeMask=1;
-	D3D12_RESOURCE_DESC buffer{}; buffer.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
-	buffer.Width=upload_bytes_per_frame*directx12_renderer::frame_count; buffer.Height=1; buffer.DepthOrArraySize=1;
-	buffer.MipLevels=1; buffer.SampleDesc.Count=1; buffer.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-	if (FAILED(device_->get()->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&buffer,
-		D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,IID_PPV_ARGS(upload_buffer_.GetAddressOf())))) { initialization_error_ = 6; return false; }
-	D3D12_RANGE no_read{0,0};
-	if (FAILED(upload_buffer_->Map(0,&no_read,reinterpret_cast<void**>(&mapped_upload_)))) { initialization_error_ = 7; return false; }
-	if (!create_fallback_texture()) { initialization_error_ = 8; return false; }
+	return true;
+}
+
+// 候補側だけを変更する。途中失敗時は現在の描画を維持する。
+bool gltf_renderer12::reload_shader(const std::string& source, std::string& diagnostics)
+{
+	gltf_renderer12 candidate;
+	candidate.device_ = device_;
+	if (!candidate.create_pipelines(source, diagnostics))
+	{
+		diagnostics += "\nPSO creation stage: " + std::to_string(candidate.initialization_error_);
+		return false;
+	}
+	root_signature_.Swap(candidate.root_signature_);
+	pipeline_state_.Swap(candidate.pipeline_state_);
+	double_sided_pipeline_state_.Swap(candidate.double_sided_pipeline_state_);
+	alpha_pipeline_state_.Swap(candidate.alpha_pipeline_state_);
+	shadow_pipeline_state_.Swap(candidate.shadow_pipeline_state_);
+	mesh_root_signature_.Swap(candidate.mesh_root_signature_);
+	mesh_pipeline_state_.Swap(candidate.mesh_pipeline_state_);
+	mesh_double_sided_pipeline_state_.Swap(candidate.mesh_double_sided_pipeline_state_);
+	mesh_shader_available_ = candidate.mesh_shader_available_;
 	return true;
 }
 
@@ -537,7 +624,7 @@ void gltf_renderer12::draw_node(ID3D12GraphicsCommandList* command_list,const gl
 				texture_handles[texture_slot] = handle;
 			}
 			constants.roughness_flags.y = static_cast<float>(flags);
-			if (material && material->procedural_stone) constants.roughness_flags.y=static_cast<float>(flags|64u);
+			if (material) constants.roughness_flags.y = static_cast<float>(flags | material->vegetation_material | (material->procedural_stone ? 64u : 0u));
 			const auto scene_address=upload(&constants,sizeof(constants));
 			if(!scene_address) return;
 			const bool use_mesh = !depth_only && prefer_mesh_shader && mesh_commands && primitive.meshlet_count > 0 &&

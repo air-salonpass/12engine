@@ -27,6 +27,7 @@ struct Vertex
     float2 texcoord;
     uint4 joints;
     float4 weights;
+    float3 color;
 };
 
 struct Meshlet
@@ -51,6 +52,7 @@ struct VSOutput
     float2 uv : TEXCOORD;
     float3 view_position : TEXCOORD1;
     float3 world_position : TEXCOORD2;
+    float3 color : COLOR0;
 };
 
 uint3 unpack_triangle(uint packed)
@@ -93,6 +95,7 @@ void MSMain(uint thread_id : SV_GroupThreadID, uint group_id : SV_GroupID,
     output.tangent = mul(mul(tangent, (float3x3)world), (float3x3)view);
     output.tangent_sign = input.tangent.w * (determinant((float3x3)world) < 0 ? -1 : 1);
     output.uv = input.texcoord;
+    output.color = input.color;
     output.view_position = view_position.xyz;
     output.world_position = world_position.xyz;
     output_vertices[thread_id] = output;

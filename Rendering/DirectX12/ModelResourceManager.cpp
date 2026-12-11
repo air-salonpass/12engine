@@ -1,10 +1,13 @@
-#include "ModelResourceManager.h"
+﻿#include "ModelResourceManager.h"
 
 #include <filesystem>
+#include <chrono>
+#include <fstream>
 
 void model_resource_manager12::initialize(std::shared_ptr<directx12_device> device)
 {
 	device_ = std::move(device);
+    profile_ = GetEnvironmentVariableW(L"JISAKU_LOAD_PROFILE", nullptr, 0) != 0;
 }
 
 std::string model_resource_manager12::normalized_path(const std::string& filename)
@@ -44,35 +47,39 @@ bool model_resource_manager12::request(const std::string& filename)
 
 void model_resource_manager12::launch_next()
 {
-	if (job_running_.load(std::memory_order_acquire) || requests_.empty()) return;
-	const std::string filename = requests_.front();
-	requests_.pop_front();
-	job_running_.store(true, std::memory_order_release);
-	const auto device = device_;
-	if (!worker_.submit([this, device, filename]
-	{
-		completed_load result;
-		result.filename = filename;
-		try
-		{
-			result.model = std::make_shared<gltf_model12>(device);
-			if (!result.model->load(filename))
-			{
-				result.error = result.model->error();
-				result.model.reset();
-			}
-		}
-		catch (const std::exception& exception) { result.error = exception.what(); result.model.reset(); }
-		catch (...) { result.error = "モデル読込み中に不明なエラーが発生しました。"; result.model.reset(); }
-		{
-			std::lock_guard<std::mutex> lock(completed_mutex_);
-			completed_.push_back(std::move(result));
-		}
-	}))
-	{
-		job_running_.store(false, std::memory_order_release);
-		queued_.erase(filename);
-	}
+    // PERF_ASSET_WORKERS CPU解析を最大2本に絞る 展開中のメモリと編集へのCPU負荷を抑える
+    for (auto& worker : workers_) {
+        if (requests_.empty() || in_flight_ == workers_.size()) break;
+        const auto filename = requests_.front();
+        const auto device = device_;
+        if (!worker.submit([this, device, filename] {
+            const auto start = std::chrono::steady_clock::now();
+            completed_load result;
+            result.filename = filename;
+            try {
+                result.model = std::make_shared<gltf_model12>(device);
+                if (!result.model->load(filename)) {
+                    result.error = result.model->error();
+                    result.model.reset();
+                }
+            }
+            catch (const std::exception& exception) {
+                result.error = exception.what();
+                result.model.reset();
+            }
+            catch (...) {
+                result.error = u8"モデル読み込み中に不明なエラーが発生しました";
+                result.model.reset();
+            }
+            result.worker_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+            std::lock_guard<std::mutex> lock(completed_mutex_);
+            completed_.push_back(std::move(result));
+        })) continue;
+        // submitが不成立の要求は残し 次のフレームで再試行する
+        requests_.pop_front();
+        ++in_flight_;
+    }
 }
 
 std::vector<std::string> model_resource_manager12::update()
@@ -83,9 +90,14 @@ std::vector<std::string> model_resource_manager12::update()
 		ready.swap(completed_);
 	}
 	std::vector<std::string> loaded;
-	if (!ready.empty()) job_running_.store(false, std::memory_order_release);
+	in_flight_ -= ready.size();
 	for (completed_load& result : ready)
-	{
+    {
+        if (profile_) {
+            std::ofstream log("load-profile.tsv", std::ios::app);
+            log << "asset\t" << (result.model ? "ok" : "error") << '\t'
+                << result.worker_ms << '\t' << result.filename << '\n';
+        }
 		queued_.erase(result.filename);
 		if (result.model)
 		{
@@ -107,7 +119,8 @@ std::shared_ptr<gltf_model12> model_resource_manager12::find(const std::string& 
 
 void model_resource_manager12::stop()
 {
-	worker_.stop();
-	job_running_.store(false, std::memory_order_release);
+	for (auto& worker : workers_) worker.stop();
+    in_flight_ = 0;
+    completed_.clear();
 	requests_.clear();
 }

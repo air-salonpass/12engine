@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include "GltfModel.h"
 #include "Renderer.h"
@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <string>
 #include <wrl.h>
 
 // glTFモデル専用のネイティブD3D12描画器。
@@ -18,6 +19,8 @@ class gltf_renderer12
 public:
 	~gltf_renderer12();
 	bool initialize(std::shared_ptr<directx12_device> device);
+	// 呼出し元はGPU完了を待つ。失敗時は既存描画を保持する。
+	bool reload_shader(const std::string& source, std::string& diagnostics);
 	int initialization_error() const { return initialization_error_; }
 	void begin_frame(UINT frame_index);
 	// begin_frame直後に一度設定し、影・通常描画・反射で同じ照明を使う。
@@ -52,6 +55,7 @@ private:
 
 	D3D12_GPU_VIRTUAL_ADDRESS upload(const void* data, std::size_t bytes);
 	bool create_fallback_texture();
+	bool create_pipelines(const std::string& source, std::string& diagnostics);
 	void draw_node(ID3D12GraphicsCommandList* command_list, const gltf_model12& model,
 		int node_index, const DirectX::XMFLOAT4X4& world,
 		const DirectX::XMFLOAT4X4& view, const DirectX::XMFLOAT4X4& projection,

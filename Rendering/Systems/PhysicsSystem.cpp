@@ -1,4 +1,5 @@
-#include "PhysicsSystem.h"
+﻿#include "PhysicsSystem.h"
+#include "../Terrain/TerrainCollision.h"
 
 #include "../Components/CharacterControllerComponent.h"
 #include "../Components/ColliderComponent.h"
@@ -11,6 +12,7 @@
 
 namespace
 {
+    using namespace DirectX;
 	struct vector3
 	{
 		float x = 0, y = 0, z = 0;
@@ -37,11 +39,14 @@ namespace
 		vector3 center{};
 		vector3 half{};
 		float radius = 0.5f;
+        const collider_mesh_geometry* mesh = nullptr;
+        XMFLOAT4X4 mesh_world{};
 	};
 
 	float inverse_mass(const world_collider& value)
 	{
-		if (value.controller && value.controller->enabled) return 1.0f;
+		if (value.mesh) return 0.f;
+        if (value.controller && value.controller->enabled) return 1.0f;
 		if (!value.body || !value.body->enabled || value.body->type != rigid_body_type::dynamic_body) return 0.0f;
 		return 1.0f / (std::max)(value.body->mass, 0.001f);
 	}
@@ -129,8 +134,73 @@ namespace
 		return box_box(point_sphere, point_box, normal, penetration);
 	}
 
+    XMVECTOR load(vector3 v) { return XMVectorSet(v.x,v.y,v.z,0.f); }
+    vector3 unpack(FXMVECTOR value) {
+        XMFLOAT3 out;
+        XMStoreFloat3(&out, value);
+        return {out.x,out.y,out.z};
+    }
+
+    // COLLIDER_MESH 先に外接箱で絞り 残った候補だけ面と交差するか調べる
+    bool collide_mesh(const world_collider& object, const world_collider& mesh, vector3& normal, float& depth)
+    {
+        const BoundingBox bounds({object.center.x,object.center.y,object.center.z}, {object.half.x,object.half.y,object.half.z});
+        if (!bounds.Intersects(BoundingBox({mesh.center.x,mesh.center.y,mesh.center.z}, {mesh.half.x,mesh.half.y,mesh.half.z}))) return false;
+        const BoundingSphere sphere(bounds.Center,object.radius);
+        const bool round = object.collider->shape == collider_shape::sphere;
+        const auto matrix = XMLoadFloat4x4(&mesh.mesh_world);
+        bool hit = false;
+        depth = 0.f;
+        for (const auto& t : mesh.mesh->faces) {
+            const auto a=XMVector3TransformCoord(XMLoadFloat3(&t[0]),matrix);
+            const auto b=XMVector3TransformCoord(XMLoadFloat3(&t[1]),matrix);
+            const auto c=XMVector3TransformCoord(XMLoadFloat3(&t[2]),matrix);
+            if (!(round ? sphere.Intersects(a,b,c) : bounds.Intersects(a,b,c))) continue;
+            const auto cross = XMVector3Cross(XMVectorSubtract(b,a),XMVectorSubtract(c,a));
+            if (XMVectorGetX(XMVector3LengthSq(cross)) < 1e-14f) continue;
+            auto n = unpack(XMVector3Normalize(cross));
+            const float side = dot(object.center-unpack(a),n);
+            const float support = round ? object.radius :
+                std::abs(n.x)*object.half.x + std::abs(n.y)*object.half.y + std::abs(n.z)*object.half.z;
+            const float penetration = (std::max)(0.f,support-std::abs(side));
+            if (!hit || penetration > depth) {
+                hit = true;
+                depth = penetration;
+                normal = n * (side >= 0.f ? -1.f : 1.f);
+            }
+        }
+        return hit;
+    }
+
+    void bind_mesh(world_collider& world, const physics_system::mesh_source& source)
+    {
+        if (world.collider->shape != collider_shape::mesh || !source) return;
+        const auto* mesh = source(world.entity);
+        if (!mesh || mesh->faces.empty()) return;
+        const auto& tr = *world.transform;
+        for (float scale : tr.scale3) if (std::abs(scale) < 1e-5f) return;
+        const auto matrix = XMMatrixScaling(tr.scale3[0],tr.scale3[1],tr.scale3[2]) *
+            XMMatrixRotationRollPitchYaw(XMConvertToRadians(tr.rotation[0]),XMConvertToRadians(tr.rotation[1]),XMConvertToRadians(tr.rotation[2])) *
+            XMMatrixTranslation(tr.position[0],tr.position[1],tr.position[2]);
+        XMStoreFloat4x4(&world.mesh_world,matrix);
+        BoundingBox bounds;
+        mesh->bounds.Transform(bounds,matrix);
+        world.center = unpack(XMLoadFloat3(&bounds.Center));
+        world.half = unpack(XMLoadFloat3(&bounds.Extents));
+        world.mesh = mesh;
+    }
+
 	bool collide(const world_collider& a, const world_collider& b, vector3& normal, float& penetration)
 	{
+        if (a.collider->shape == collider_shape::mesh && !a.mesh) return false;
+        if (b.collider->shape == collider_shape::mesh && !b.mesh) return false;
+        if (a.mesh && b.mesh) return false;
+        if (b.mesh) return collide_mesh(a,b,normal,penetration);
+        if (a.mesh) {
+            const bool hit = collide_mesh(b,a,normal,penetration);
+            normal = normal * -1.f;
+            return hit;
+        }
 		const bool a_sphere = a.collider->shape == collider_shape::sphere;
 		const bool b_sphere = b.collider->shape == collider_shape::sphere;
 		if (a_sphere && b_sphere) return sphere_sphere(a, b, normal, penetration);
@@ -239,12 +309,31 @@ bool physics_system::raycast(scene_registry& scene, const float origin_value[3],
 	{
 		if (entity == ignored_entity) return;
 		if (!collider.enabled || (layer_mask & (1u << (std::min)(collider.layer, 31u))) == 0) return;
-		const world_collider world = make_world_collider(entity, transform, collider);
+		auto world = make_world_collider(entity, transform, collider);
+        bind_mesh(world, mesh_source_);
+        if (collider.shape == collider_shape::mesh && !world.mesh) return;
 		float distance = 0.0f;
 		vector3 normal{};
-		const bool intersects = collider.shape == collider_shape::sphere ?
+		bool intersects = collider.shape == collider_shape::sphere ?
 			ray_sphere(origin, direction, world, nearest, distance, normal) :
 			ray_box(origin, direction, world, nearest, distance, normal);
+        if (world.mesh && intersects) {
+            intersects = false;
+            distance = nearest;
+            const auto matrix = XMLoadFloat4x4(&world.mesh_world);
+            for (const auto& t : world.mesh->faces) {
+                const auto a=XMVector3TransformCoord(XMLoadFloat3(&t[0]),matrix);
+                const auto b=XMVector3TransformCoord(XMLoadFloat3(&t[1]),matrix);
+                const auto c=XMVector3TransformCoord(XMLoadFloat3(&t[2]),matrix);
+                float triangle_distance;
+                if (!TriangleTests::Intersects(load(origin),load(direction),a,b,c,triangle_distance) ||
+                    triangle_distance > distance) continue;
+                distance = triangle_distance;
+                intersects = true;
+                normal = normalized(unpack(XMVector3Cross(XMVectorSubtract(b,a),XMVectorSubtract(c,a))));
+                if (dot(normal,direction) > 0.f) normal = normal * -1.f;
+            }
+        }
 		if (!intersects || distance > nearest) return;
 		nearest = distance;
 		found = true;
@@ -254,6 +343,13 @@ bool physics_system::raycast(scene_registry& scene, const float origin_value[3],
 		hit.point[0] = point.x; hit.point[1] = point.y; hit.point[2] = point.z;
 		hit.normal[0] = normal.x; hit.normal[1] = normal.y; hit.normal[2] = normal.z;
 	});
+    if(terrain_ && (layer_mask&1u)) {
+        float p[3]{};const float dir[]{direction.x,direction.y,direction.z};
+        if(terrain_->raycast(origin_value,dir,nearest,p)) {
+            found=true;hit.entity=0xfffffffeu;hit.distance=nearest;
+            std::copy(p,p+3,hit.point);hit.normal[0]=0;hit.normal[1]=1;hit.normal[2]=0;
+        }
+    }
 	return found;
 }
 
@@ -267,7 +363,22 @@ std::vector<scene_entity> physics_system::overlap_sphere(scene_registry& scene,
 		transform_component& transform, collider_component& collider)
 	{
 		if (!collider.enabled || (layer_mask & (1u << (std::min)(collider.layer, 31u))) == 0) return;
-		const world_collider world = make_world_collider(entity, transform, collider);
+		auto world = make_world_collider(entity, transform, collider);
+        bind_mesh(world, mesh_source_);
+        if (collider.shape == collider_shape::mesh && !world.mesh) return;
+        if (world.mesh) {
+            collider_component shape;
+            shape.shape = collider_shape::sphere;
+            world_collider query;
+            query.collider = &shape;
+            query.center = center;
+            query.radius = radius;
+            query.half = {radius,radius,radius};
+            vector3 normal{};
+            float depth;
+            if (collide_mesh(query,world,normal,depth)) result.push_back(entity);
+            return;
+        }
 		if (collider.shape == collider_shape::sphere)
 		{
 			const float combined = radius + world.radius;
@@ -295,6 +406,7 @@ void physics_system::update(scene_registry& scene, float elapsed_seconds)
 		// 途中Stepですでに離れたPairを誤ってStay扱いしないために毎Step再構築する。
 		contacts_.clear();
 		simulate(scene, fixed_delta);
+        resolve_terrain_support(scene,terrain_);
 		accumulator_ -= fixed_delta;
 		++steps;
 	}
@@ -374,7 +486,13 @@ void physics_system::simulate(scene_registry& scene, float delta)
 			if (!collider.enabled) return;
 			auto* body = scene.get<rigid_body_component>(entity);
 			auto* controller = scene.get<character_controller_component>(entity);
-			if (controller && controller->enabled)
+			if (collider.shape == collider_shape::mesh) {
+                auto world = make_world_collider(entity, transform, collider);
+                bind_mesh(world, mesh_source_);
+                if (world.mesh) colliders.push_back(world);
+                return;
+            }
+            if (controller && controller->enabled)
 			{
 				// Controllerは全Colliderの境界が揃った後で移動する。段差上と頭上を同じ状態で調べるため。
 			}

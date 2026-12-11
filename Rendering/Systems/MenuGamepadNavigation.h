@@ -1,41 +1,32 @@
-#pragma once
+﻿#pragma once
 #include "../imgui/imgui.h"
-#include <algorithm>
 
-namespace engine_ui
-{
-// OS固有のパッド取得とUIを分ける。DualSense/XInputを同じボタンの意味に正規化して渡す。
-// 呼出し位置はWin32_NewFrameの後、ImGui::NewFrameの前。逆順ではWin32側に上書きされる。
-// 接続画面や設定画面だけ有効にし、戦闘中はUIへ入力を流さない。
-struct menu_pad
-{
-    bool connected=false, accept=false, cancel=false;
-    bool up=false, down=false, left=false, right=false, slow=false, fast=false;
-    float x=0, y=0;
+namespace engine_ui {
+// OSごとの取得結果を同じ意味へ変換してUIへ渡す
+// Win32_NewFrameの後 ImGui::NewFrameの前に呼び 画面切替えや非アクティブ時は全ボタンを離す
+struct menu_pad {
+    bool connected=false,accept=false,cancel=false;
+    bool up=false,down=false,left=false,right=false,slow=false,fast=false;
+    float x=0,y=0;
 };
-inline void apply_menu_gamepads(const menu_pad* pads, unsigned count, bool enabled, bool focused, bool blocked)
-{
+inline void apply_menu_gamepads(const menu_pad* pads,unsigned count,bool enabled,bool focused,bool blocked) {
     auto& io=ImGui::GetIO();
-    const auto flags=ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
-    if (enabled) io.ConfigFlags |= flags; else io.ConfigFlags &= ~flags;
-    std::fill(std::begin(io.NavInputs),std::end(io.NavInputs),0.0f);
-    io.BackendFlags &= ~ImGuiBackendFlags_HasGamepad;
-    if (!enabled || !focused) return;
-    // 既存メニューのEnter決定も維持する。文字入力中のEnterは入力欄自身へ任せる。
-    const int enter=io.KeyMap[ImGuiKey_Enter];
-    if (!blocked && !io.WantTextInput && !io.KeyAlt && enter>=0 && io.KeysDown[enter])
-        io.NavInputs[ImGuiNavInput_Activate]=1.0f;
-    for (unsigned i=0;i<count;++i)
-    {
-        const auto& p=pads[i]; if (!p.connected) continue;
-        io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
-        if (blocked) continue;
-        const auto set=[&](ImGuiNavInput key,bool value) { if (value) io.NavInputs[key]=1.0f; };
-        set(ImGuiNavInput_Activate,p.accept); set(ImGuiNavInput_Cancel,p.cancel);
-        // スティックも選択移動へ割り当てる。0.5のデッドゾーンで触れただけの誤操作を防ぐ。
-        set(ImGuiNavInput_DpadUp,p.up || p.y>0.5f); set(ImGuiNavInput_DpadDown,p.down || p.y< -0.5f);
-        set(ImGuiNavInput_DpadLeft,p.left || p.x< -0.5f); set(ImGuiNavInput_DpadRight,p.right || p.x>0.5f);
-        set(ImGuiNavInput_TweakSlow,p.slow); set(ImGuiNavInput_TweakFast,p.fast);
+    const auto flags=ImGuiConfigFlags_NavEnableKeyboard|ImGuiConfigFlags_NavEnableGamepad;
+    if(enabled)io.ConfigFlags|=flags;else io.ConfigFlags&=~flags;
+    bool connected=false,accept=false,cancel=false,up=false,down=false,left=false,right=false,slow=false,fast=false;
+    if(enabled && focused) {
+        for(unsigned i=0;i<count;++i){const auto& p=pads[i];if(!p.connected)continue;connected=true;if(blocked)continue;
+            accept|=p.accept;cancel|=p.cancel;up|=p.up||p.y>.5f;down|=p.down||p.y<-.5f;
+            left|=p.left||p.x<-.5f;right|=p.right||p.x>.5f;slow|=p.slow;fast|=p.fast;
+        }
+        // Enterによる既存の決定操作を維持し 文字入力中は入力欄へ任せる
+        if(!blocked && !io.WantTextInput && !io.KeyAlt && ImGui::IsKeyDown(ImGuiKey_Enter)){accept=true;connected=true;}
     }
+    if(connected)io.BackendFlags|=ImGuiBackendFlags_HasGamepad;else io.BackendFlags&=~ImGuiBackendFlags_HasGamepad;
+    // 新しいWin32 Backendと同じイベントAPIを使い 旧NavInputsとの混在を避ける
+    io.AddKeyEvent(ImGuiKey_GamepadFaceDown,accept);io.AddKeyEvent(ImGuiKey_GamepadFaceRight,cancel);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadUp,up);io.AddKeyEvent(ImGuiKey_GamepadDpadDown,down);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadLeft,left);io.AddKeyEvent(ImGuiKey_GamepadDpadRight,right);
+    io.AddKeyEvent(ImGuiKey_GamepadL1,slow);io.AddKeyEvent(ImGuiKey_GamepadR1,fast);
 }
 }

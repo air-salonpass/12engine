@@ -1,0 +1,14 @@
+﻿# Dear ImGuiの固定バージョン
+
+公式の v1.90.9-docking を使用する
+https://github.com/ocornut/imgui/tree/v1.90.9-docking
+LICENSE.txtのMITライセンスと著作権表示を保持する
+imgui_tables.cppもビルドへ登録する
+imconfig.hの既存設定と日本語Glyphを維持する
+
+ImGuizmoは既存版を維持して互換修正する
+IMGUI_DEFINE_MATH_OPERATORSをimgui.hより前に定義する
+CaptureMouseFromAppをSetNextFrameWantCaptureMouseへ置き換えてtrueを明示する
+ImageやViewportのInvisibleButton上で操作できるようCanActivateのItem除外を外す
+呼出し側のEnableをSceneのHoverか操作継続中に限定して他パネル上での開始を防ぐ
+元のライセンスと第三者コメントは保持する

@@ -33,6 +33,7 @@ public:
 	UINT width() const { return width_; }
 	UINT height() const { return height_; }
 	UINT frame_index() const { return frame_index_; }
+	std::uint64_t latest_submission() const { return latest_submission_; }
 	D3D12_CPU_DESCRIPTOR_HANDLE current_rtv() const { return frames_[frame_index_].rtv.cpu; }
 	D3D12_CPU_DESCRIPTOR_HANDLE dsv() const { return dsv_.cpu; }
 
@@ -54,4 +55,5 @@ private:
 	UINT width_ = 0;
 	UINT height_ = 0;
 	bool recording_ = false;
+	std::uint64_t latest_submission_ = 0;
 };

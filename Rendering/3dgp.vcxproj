@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|Win32">
@@ -200,9 +200,7 @@
 	<ClCompile Include="DirectX12\Renderer.cpp" />
 	<ClCompile Include="DirectX12\GltfModel.cpp" />
 	<ClCompile Include="DirectX12\GltfRenderer.cpp" />
-	<ClCompile Include="DirectX12\EditorImGui.cpp">
-	  <ExcludedFromBuild Condition="'$(Configuration)'=='Release'">true</ExcludedFromBuild>
-	</ClCompile>
+	<ClCompile Include="DirectX12\EditorImGui.cpp" />
 	<ClCompile Include="DirectX12\SceneRenderTarget.cpp" />
 	<ClCompile Include="DirectX12\ScreenSpaceReflection.cpp" />
 	<ClCompile Include="DirectX12\NativePreview.cpp" />
@@ -219,24 +217,13 @@
 	<ClCompile Include="ThirdParty\ImGuizmo\ImGuizmo.cpp">
       <ExcludedFromBuild Condition="'$(Configuration)'=='Release'">true</ExcludedFromBuild>
     </ClCompile>
-    <ClCompile Include="imgui\imgui.cpp">
-      <ExcludedFromBuild Condition="'$(Configuration)'=='Release'">true</ExcludedFromBuild>
-    </ClCompile>
-    <ClCompile Include="imgui\imgui_draw.cpp">
-      <ExcludedFromBuild Condition="'$(Configuration)'=='Release'">true</ExcludedFromBuild>
-    </ClCompile>
-	<ClCompile Include="imgui\imgui_impl_dx12.cpp">
-	  <ExcludedFromBuild Condition="'$(Configuration)'=='Release'">true</ExcludedFromBuild>
-	</ClCompile>
-    <ClCompile Include="imgui\imgui_impl_win32.cpp">
-      <ExcludedFromBuild Condition="'$(Configuration)'=='Release'">true</ExcludedFromBuild>
-    </ClCompile>
-    <ClCompile Include="imgui\imgui_ja_gryph_ranges.cpp">
-      <ExcludedFromBuild Condition="'$(Configuration)'=='Release'">true</ExcludedFromBuild>
-    </ClCompile>
-    <ClCompile Include="imgui\imgui_widgets.cpp">
-      <ExcludedFromBuild Condition="'$(Configuration)'=='Release'">true</ExcludedFromBuild>
-    </ClCompile>
+    <ClCompile Include="imgui\imgui.cpp" />
+    <ClCompile Include="imgui\imgui_tables.cpp" />
+    <ClCompile Include="imgui\imgui_draw.cpp" />
+	<ClCompile Include="imgui\imgui_impl_dx12.cpp" />
+    <ClCompile Include="imgui\imgui_impl_win32.cpp" />
+    <ClCompile Include="imgui\imgui_ja_gryph_ranges.cpp" />
+    <ClCompile Include="imgui\imgui_widgets.cpp" />
     <ClCompile Include="main.cpp" />
   </ItemGroup>
   <ItemGroup>
@@ -299,7 +286,8 @@
 	<ClInclude Include="tinygltf-release\tiny_gltf.h" />
   </ItemGroup>
   <ItemGroup>
-	<None Include="COMPONENT_SYSTEM_GUIDE.md" />
+	<None Include="Shaders\HotReload\Model.hlsl" />
+    <None Include="COMPONENT_SYSTEM_GUIDE.md" />
 	<None Include="DirectX12\BEGINNER_IMPLEMENTATION_GUIDE.md" />
 	<None Include="DirectX12\TEAM_PRODUCTION_GAP_ANALYSIS.md" />
 	<None Include="DirectX12\TEAM_DEVELOPMENT_GUIDE.md" />
@@ -527,6 +515,22 @@
       <ObjectFileOutput>$(OutDir)GltfMeshMS.cso</ObjectFileOutput>
       <ExcludedFromBuild Condition="'$(Platform)'!='x64'">true</ExcludedFromBuild>
     </FxCompile>
+    <FxCompile Include="DirectX12\Shaders\GltfMeshPS.hlsl">
+      <ShaderType>Pixel</ShaderType>
+      <ShaderModel>6.5</ShaderModel>
+      <EntryPointName>PSMain</EntryPointName>
+      <AdditionalInputs>$(ProjectDir)Shaders\HotReload\Model.hlsl;%(AdditionalInputs)</AdditionalInputs>
+      <ObjectFileOutput>$(OutDir)GltfMeshPS.cso</ObjectFileOutput>
+      <ExcludedFromBuild Condition="'$(Platform)'!='x64'">true</ExcludedFromBuild>
+    </FxCompile>
+  </ItemGroup>
+  <Target Name="CopyMeshPixelSource" AfterTargets="Build" Condition="'$(Platform)'=='x64'">
+    <Copy SourceFiles="$(ProjectDir)Shaders\HotReload\Model.hlsl" DestinationFiles="$(OutDir)GltfMeshPS.source.hlsl" SkipUnchangedFiles="true" />
+  </Target>
+  <ItemGroup>
+    <None Include="..\Tools\MeasureEngineLoad.ps1" />
+    <None Include="resources\samples\Maps\07_Windcut_Basin.jscene" />
+    <None Include="resources\scenes\Windcut_Basin.json" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
@@ -547,5 +551,80 @@
     <ClInclude Include="Networking\LanDiscovery.h" />
     <ClInclude Include="Networking\ConnectionAddress.h" />
     <ClInclude Include="Systems\MenuGamepadNavigation.h" />
+  </ItemGroup>
+<ItemGroup><ClInclude Include="Debug\WorldOverlay.h" /><ClInclude Include="Debug\ContactGeometry.h" /><ClInclude Include="Debug\ContactDebugFrame.h" /></ItemGroup>
+
+  <ItemGroup>
+    <None Include="Effects\ProceduralCombatVfx.hlsli" />
+    <ClInclude Include="Components\CombatVfxEmitterComponent.h" />
+    <ClInclude Include="Systems\CombatVfxSystem.h" />
+    <ClInclude Include="Effects\CombatVfxSerialization.h" />
+    <ClInclude Include="DirectX12\CombatVfxRenderer.h" />
+    <ClCompile Include="DirectX12\CombatVfxRenderer.cpp" />
+  </ItemGroup>
+<ItemGroup><ClCompile Include="Scripting\BuiltinScripts.cpp" /><ClInclude Include="Scripting\ScriptRegistry.h" /><ClInclude Include="Scripting\ScriptInspector.h" /><ClInclude Include="Scripting\EntityFeatures.h" /><ClInclude Include="Scripting\PhysicsInspector.h" /></ItemGroup>
+<ItemGroup><ClCompile Include="DirectX12\TerrainIntegration.cpp" /></ItemGroup>
+<ItemGroup><ClInclude Include="Terrain\TerrainDocument.h" /><ClInclude Include="Terrain\TerrainEditor.h" /><ClInclude Include="Terrain\TerrainCollision.h" /></ItemGroup>
+
+  <ItemGroup>
+    <ClInclude Include="Editor\AssetBrowser.h" />
+    <ClInclude Include="Editor\DockLayout.h" />
+    <ClInclude Include="Editor\ScenePicking.h" />
+    <None Include="Documentation\AUTHORING_REFACTOR_STATUS.md" />
+    <None Include="Documentation\COMBAT_VFX_GUIDE.md" />
+    <None Include="Documentation\COMBAT_VFX_HANDOFF.md" />
+    <None Include="Documentation\CONTACT_DEBUG_GUIDE.md" />
+    <None Include="Documentation\CONTROLLER_MENU_GUIDE.md" />
+    <None Include="Documentation\EDITOR_UI_GUIDE.md" />
+    <None Include="Documentation\FIRST_PERSON_PLAYER_GUIDE.md" />
+    <None Include="Documentation\HOT_RELOAD_GUIDE.md" />
+    <None Include="Documentation\IMPLEMENTATION_MAP.md" />
+    <None Include="Documentation\LAN_CONNECTION_GUIDE.md" />
+    <None Include="Documentation\LAN_DISCOVERY_GUIDE.md" />
+    <None Include="Documentation\LIGHTING_GUIDE.md" />
+    <None Include="Documentation\ONLINE_NETWORKING_GUIDE.md" />
+    <None Include="Documentation\STAGE_SAMPLE_GUIDE.md" />
+    <None Include="Documentation\TEAM_FEATURE_PLAN.md" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ClInclude Include="Editor\ModelSelectionBounds.h" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="Documentation\EDITOR_WORKSPACE_GUIDE.md" />
+    <None Include="Documentation\SCRIPT_TERRAIN_GUIDE.md" />
+    <None Include="..\AGENTS.md" />
+    <None Include="..\Tools\SyncProjectFilters.py" />
+    <None Include="..\Tools\SyncProjectFilters.ps1" />
+    <None Include="imgui\DOCKING_VERSION.md" />
+    <None Include="imgui\LICENSE.txt" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ClInclude Include="Editor\CanvasEditor.h" />
+    <ClInclude Include="Components\CanvasWidgetComponent.h" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="Documentation\CANVAS_UI_GUIDE.md" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="resources\samples\Canvas\Canvas_Overlap.jscene" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="Documentation\PERFORMANCE_GUIDE.md" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="resources\samples\StageKit\Models\BasinRock.gltf" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ClInclude Include="Components\ColliderMeshGeometry.h" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="Documentation\MEADOW_COLLIDER_GUIDE.md" />
   </ItemGroup>
 </Project>

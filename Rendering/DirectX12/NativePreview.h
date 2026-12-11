@@ -1,10 +1,15 @@
 #pragma once
 
 #include "EditorImGui.h"
+#include "../Editor/AssetBrowser.h"
+#include "../Debug/ContactDebugFrame.h"
 #include "EditorViewTarget.h"
 #include "EnvironmentLighting.h"
 #include "AnimationSystem12.h"
 #include "GltfRenderer.h"
+#include "../Terrain/TerrainEditor.h"
+#include "CombatVfxRenderer.h"
+#include "../Systems/CombatVfxSystem.h"
 #include "FrameLimiter.h"
 #include "ModelResourceManager.h"
 #include "ScreenSpaceReflection.h"
@@ -18,6 +23,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -37,11 +43,32 @@
 class native_preview12 final : public window_application
 {
 public:
-	explicit native_preview12(HWND hwnd) : hwnd_(hwnd) {}
+	explicit native_preview12(HWND hwnd, std::string startup_scene)
+        : hwnd_(hwnd), startup_scene_(std::move(startup_scene)) {}
 	int run() override;
+    // 格闘ゲーム側の接触Systemから、実判定に使った形状だけを渡す。各固定更新の先頭でclearする。
+    engine_debug::contact_debug_frame& contact_debug() { return contact_debug_frame_; }
+
 	LRESULT handle_message(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) override;
 
 private:
+    terrain_editor terrain_editor_;
+    terrain_document applied_terrain_;
+    struct terrain_build_result {
+        terrain_document document;
+        std::shared_ptr<gltf_model12> model;
+        std::string error;
+    };
+    std::future<terrain_build_result> terrain_build_;
+    struct retired_terrain {
+        std::uint64_t graphics_fence;
+        std::shared_ptr<gltf_model12> model;
+    };
+    std::vector<retired_terrain> retired_terrain_;
+    void apply_terrain_edit();
+    bool editor_show_game_=false;
+    int collision_display_mode_=0; // 0=物理Collider、1=格闘判定、2=両方。診断中だけの設定。
+    engine_debug::contact_debug_frame contact_debug_frame_;
 	bool initialize();
 	// 1フレームのゲーム状態更新。入力→System更新→描画の順序を崩さない。
 	void update(float elapsed_time);
@@ -72,6 +99,7 @@ private:
 		// scene_registryのコピーで全Component Storageを複製し、Undo/Redoを成立させる。
 		// Componentに外部所有の生ポインターを入れると、このコピーが危険になるので禁止。
 		scene_registry scene;
+        terrain_document terrain;
 		scene_entity selected = null_scene_entity;
 		scene_entity camera = null_scene_entity;
 		scene_entity light = null_scene_entity;
@@ -91,6 +119,7 @@ private:
 	void update_player_cursor();
 
 	HWND hwnd_ = nullptr;
+    std::string startup_scene_;
 	directx12_renderer renderer_;
 	frame_limiter12 frame_limiter_;
 	model_resource_manager12 model_resources_;
@@ -110,6 +139,7 @@ private:
 	bool mouse_look_ = false;
 	bool player_paused_ = false;
 	float player_eye_y_ = 0;
+    float terrain_wetness_ = 0.f;
 	void set_player_paused(bool paused);
 	float mouse_sensitivity_ = 0.12f;
 	scene_entity selected_entity_ = null_scene_entity;
@@ -141,9 +171,23 @@ private:
 	bool drag_cancelled_=false;
 	std::string editor_error_;
 	std::string current_scene_path_;
+	editor_asset_browser asset_browser_;
 	std::string asset_browser_directory_;
 	std::string selected_asset_path_;
 	double asset_navigation_time_ = 0.0;
+	// Editor作業状態。Scene/Prefab・Undo・同期の対象外。
+	void update_shader_reload(float elapsed);
+	bool shader_auto_reload_ = true;
+	bool shader_reload_requested_ = false;
+	float shader_watch_elapsed_ = 0;
+	std::string shader_observed_source_, shader_pending_source_, shader_reload_status_;
+	void update_vfx_reload(float elapsed);
+    combat_vfx_system combat_vfx_system_;
+    combat_vfx_renderer12 combat_vfx_renderer_;
+    bool vfx_preview_paused_ = false; // 通常Pause中にも動かす場合だけON。ゲームPauseとは別。
+    bool vfx_auto_reload_ = true, vfx_reload_requested_ = false;
+    float vfx_watch_elapsed_ = 0;
+    std::string vfx_observed_source_, vfx_pending_source_;
 	gltf_renderer12 model_renderer_;
 	sun_shadow_map12 sun_shadow_;
 	std::unique_ptr<environment_lighting12> environment_lighting_;
@@ -155,9 +199,7 @@ private:
 	editor_view_target12 scene_display_target_;
 	editor_view_target12 game_target_;
 	screen_space_reflection12 ssr_;
-#ifdef USE_IMGUI
-	editor_imgui12 imgui_;
-#endif
+editor_imgui12 imgui_;
 	std::atomic<UINT> pending_width_{ 0 };
 	std::atomic<UINT> pending_height_{ 0 };
 	bool play_mode_ = true;

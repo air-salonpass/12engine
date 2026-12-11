@@ -105,6 +105,13 @@ public:
 	rigid_body_component& add_rigid_body(scene_entity entity) { return add<rigid_body_component>(entity); }
 	character_controller_component& add_character_controller(scene_entity entity) { return add<character_controller_component>(entity); }
 
+	template<class Component>
+	void remove(scene_entity entity)
+	{
+		const auto storage = storages_.find(typeid(Component));
+		if (storage != storages_.end()) storage->second->erase(entity);
+	}
+
 	void destroy(scene_entity entity)
 	{
 		entities_.erase(std::remove(entities_.begin(), entities_.end(), entity), entities_.end());

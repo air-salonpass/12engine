@@ -51,21 +51,56 @@ float ambient_visibility(float2 uv,float3 p,float3 n) {
  }
  return 1-saturate(occlusion*display_parameters.y*3.0/12.0);
 }
+// PROCEDURAL_WEATHER 空はワールド方向で 雨筋は画面座標で作る
+float weather_hash(float2 p) { return frac(sin(dot(p,float2(127.1,311.7)))*43758.5453); }
+float weather_noise(float2 p) {
+ float2 i=floor(p), f=frac(p); f=f*f*(3-2*f);
+ return lerp(lerp(weather_hash(i),weather_hash(i+float2(1,0)),f.x),
+             lerp(weather_hash(i+float2(0,1)),weather_hash(i+1),f.x),f.y);
+}
+float3 generated_sky(float3 ray) {
+ float height=saturate(ray.y);
+ float3 blue=max(sky_color_intensity.rgb,float3(.03,.05,.08));
+ float3 horizon=lerp(float3(.52,.66,.79),float3(.44,.46,.49),weather.y);
+ float3 sky=lerp(horizon,blue*float3(.42,.61,1.0),pow(height,.42));
+ float cosine=saturate(dot(ray,normalize(sun_direction.xyz)));
+ float gap=1-cosine;
+ // 太陽の中心から連続的に弱め 白く切り抜いた円の輪郭が出ないようにする
+ float core=.82*exp2(-gap*2700)+.51*exp2(-gap*740);
+ float glow=exp2(-gap*155)*.18+exp2(-gap*21)*.05;
+ float2 plane=ray.xz/max(ray.y+.18,.2)*2.6+weather.z*float2(.012,.0042);
+ float shape=weather_noise(plane)*.57+weather_noise(plane*2.1)*.28+weather_noise(plane*4.4)*.15;
+ float cover=smoothstep(1-weather.x*.74,1-weather.x*.74+.16,shape)*smoothstep(0,.12,ray.y);
+ float3 cloud=lerp(float3(.85,.88,.92),float3(.37,.40,.44),saturate(shape*.36+weather.y*.70));
+ float3 sunlight=sun_color_intensity.rgb*sun_color_intensity.a;
+ return lerp(sky+sunlight*(core+glow),cloud+sunlight*glow*.4,cover);
+}
+float3 weather_display(float3 hdr,float2 uv) {
+ if(weather.y>.001) {
+  float2 p=float2((uv.x+uv.y*.17)*184,uv.y*23);
+  float lane=weather_hash(float2(floor(p.x),4));
+  // 画面座標は下へ増えるので 時間を引いて雨筋を下へ送る
+  p.y-=weather.z*(13+lane*13);
+  float id=weather_hash(floor(p));
+  float streak=(1-smoothstep(.04,.18,abs(frac(p.x)-.5)))*smoothstep(.54,.96,frac(p.y));
+  hdr+=float3(.095,.115,.155)*streak*step(1-weather.y*.52,id)*weather.y;
+ }
+ return display_color(hdr);
+}
 float4 PSMain(Output input):SV_TARGET {
  float4 base=scene_color.SampleLevel(linear_clamp,input.uv,0); float depth=scene_depth.SampleLevel(linear_clamp,input.uv,0).r;
  if(depth>=0.99999) {
   // 背景も同じ手続き環境光の色で描く。地形・火・水用の外部画像は必要としない。
   float3 view_ray=normalize(reconstruct_view(input.uv,0.999));
   float3 world_ray=normalize(mul(view_ray,(float3x3)inverse_view));
-  float3 sky=procedural_environment(world_ray);
-  float sun_glow=pow(saturate(dot(world_ray,normalize(sun_direction.xyz))),128)*0.08;
-  sky+=sun_color_intensity.rgb*sun_color_intensity.a*sun_glow;
-  return float4(display_color(sky),1);
+  float3 sky=generated_sky(world_ray);
+  // 深度を書かない発光板も空の手前に残す。背景のHDRクリア色は0を使う。
+  return float4(weather_display(sky+max(base.rgb,0),input.uv),1);
  }
  float3 p=reconstruct_view(input.uv,depth); float3 n=normalize(scene_normal.SampleLevel(linear_clamp,input.uv,0).xyz*2-1);
  float visibility=ambient_visibility(input.uv,p,n);
  // 現在は照明成分を分けて保持しないため、SSAOは最終HDR色へ控えめに合成する近似。
- if(parameters.x<=0) return float4(display_color(base.rgb*visibility),base.a);
+ if(parameters.x<=0) return float4(weather_display(base.rgb*visibility,input.uv),base.a);
  float3 ray=normalize(reflect(normalize(p),n)); float stride=parameters.y/max(parameters.w,1); float3 cursor=p;
  float2 hitUv=0; float hit=0;
  [loop] for(uint i=0;i<(uint)parameters.w;i++) {
@@ -77,7 +112,7 @@ float4 PSMain(Output input):SV_TARGET {
  float edge=saturate(1-max(abs(hitUv.x*2-1),abs(hitUv.y*2-1))); float fresnel=pow(1-saturate(dot(-normalize(p),n)),3);
  float3 reflection=scene_color.SampleLevel(linear_clamp,hitUv,0).rgb;
  float3 combined=lerp(base.rgb,reflection,saturate(parameters.x*hit*edge*(0.25+fresnel)));
- return float4(display_color(combined*visibility),base.a);
+ return float4(weather_display(combined*visibility,input.uv),base.a);
 })";
 
 	bool compile(const char* entry, const char* target, ComPtr<ID3DBlob>& blob)

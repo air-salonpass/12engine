@@ -12,6 +12,7 @@ cbuffer LightingConstants : register(b2) {
  float4 ground_color_intensity;
  float4 shadow_parameters;
  float4 sun_direction;
+ float4 weather;
 };
 
 // 空側を青、地面側を暖色にし、向きに応じた間接光を作る。実写HDRIは不要。

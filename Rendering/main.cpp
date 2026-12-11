@@ -1,4 +1,4 @@
-#include <time.h>
+﻿#include <time.h>
 
 #include "DirectX12/NativePreview.h"
 namespace
@@ -45,11 +45,17 @@ int WINAPI WinMain(_In_ HINSTANCE instance, _In_opt_  HINSTANCE prev_instance, _
 	AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
 	HWND hwnd = CreateWindowExW(0, application_name, L"Jisaku Engine - DirectX 12", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
 		CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top, NULL, NULL, instance, NULL);
-	ShowWindow(hwnd, cmd_show);
+	// 最大化はタスクバーを残す。自動検証の非表示起動（SW_HIDE）は尊重する。
+	ShowWindow(hwnd, cmd_show == SW_HIDE ? SW_HIDE : SW_SHOWMAXIMIZED);
 
 	std::unique_ptr<window_application> application;
 	// 標準起動をネイティブD3D12へ統一する。D3D11/D3D11On12経路にはフォールバックしない。
-	application = std::make_unique<native_preview12>(hwnd);
+	application = std::make_unique<native_preview12>(hwnd, [cmd_line] {
+        std::string argument = cmd_line ? cmd_line : "";
+        if (argument.size() > 1 && argument.front() == '"' && argument.back() == '"')
+            argument = argument.substr(1, argument.size() - 2);
+        return std::filesystem::path(argument).extension() == ".jscene" ? argument : std::string{};
+    }());
 	active_application = application.get();
 	SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(active_application));
 	const int exit_code = application->run();

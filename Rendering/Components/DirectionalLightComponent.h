@@ -15,5 +15,10 @@ struct directional_light_component
 	float shadow_strength = 0.85f;
 	// カメラの注視点を中心とする影の範囲。広げるほど同じ解像度での輪郭が粗くなる。
 	float shadow_distance = 32.0f;
+	float cloud_coverage = 0.35f;
+	float rain = 0.0f;
+    float wet_seconds = 7.f;
+    float dry_seconds = 24.f;
+    float puddle_amount = 1.f;
 	float shadow_bias = 0.0008f;
 };

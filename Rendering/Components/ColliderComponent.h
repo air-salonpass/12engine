@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include <cstdint>
 
@@ -6,7 +6,8 @@ enum class collider_shape
 {
 	box,
 	sphere,
-	capsule
+	capsule,
+    mesh
 };
 
 // 衝突形状だけを保持するComponent。GPU Resourceや衝突処理は持たない。

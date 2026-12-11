@@ -1,6 +1,14 @@
+#include "../Editor/CanvasEditor.h"
+#include "../Editor/DockLayout.h"
+#include "../Editor/ScenePicking.h"
 #include "NativePreview.h"
+#include "../Scripting/ScriptInspector.h"
+#include "../Scripting/EntityFeatures.h"
+#include "../Effects/CombatVfxSerialization.h"
 
 #include <DirectXMath.h>
+#include <d3d12sdklayers.h>
+#include <optional>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -12,29 +20,20 @@
 #include <windowsx.h>
 #include "../tinygltf-release/json.hpp"
 
-#ifdef USE_IMGUI
 #include "../imgui/imgui.h"
-#include "EditorUiHelp.h"
-#include "../imgui/imgui_internal.h"
 #include "../imgui/imgui_impl_win32.h"
-#include "../ThirdParty/ImGuizmo/ImGuizmo.h"
 extern ImWchar glyphRangesJapanese[];
 extern LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
+#ifdef USE_IMGUI
+#include "EditorUiHelp.h"
+#include "../imgui/imgui_internal.h"
+#include "../ThirdParty/ImGuizmo/ImGuizmo.h"
 #endif
 
 using namespace DirectX;
 
 namespace
 {
-#ifdef USE_IMGUI
-	// 同梱ImGuiはBeginDisabled導入前の版。無効化と薄い表示を対で積み、同じWindow内で戻す。
-	void begin_editor_disabled(bool disabled)
-	{
-		ImGui::PushItemFlag(ImGuiItemFlags_Disabled, disabled);
-		ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * (disabled ? 0.5f : 1.0f));
-	}
-	void end_editor_disabled() { ImGui::PopStyleVar(); ImGui::PopItemFlag(); }
-#endif
 	std::string wide_to_ansi(const wchar_t* text)
 	{
 		if (!text || !*text) return {};
@@ -48,11 +47,10 @@ namespace
 	std::pair<UINT, UINT> scene_target_size(UINT window_width, UINT window_height)
 	{
 #ifdef USE_IMGUI
-		// Editorの左右・上下分割後の実表示サイズで描き、余分なPixel処理と縦横比のずれをなくす。
-		const UINT side = (std::max)(320u, static_cast<UINT>(window_width * 0.28f));
-		const UINT width = (std::max)(window_width > side + 8 ? window_width - side - 8 : 1u, 1u);
-		const UINT half_height = window_height > 136 ? (window_height - 40) / 2 - 48 : 1u;
-		return { width, (std::max)(half_height, 1u) };
+        const float right=(std::max)(280.0f,window_width*.23f);
+        const float bottom=(std::min)(200.0f,window_height*.26f);
+        return {(std::max)(1u,UINT((std::max)(1.0f,float(window_width)-200-right-8))),
+                (std::max)(1u,UINT((std::max)(1.0f,float(window_height)-40-bottom-50)))};
 #else
 		return { (std::max)(window_width, 1u), (std::max)(window_height, 1u) };
 #endif
@@ -76,12 +74,13 @@ bool native_preview12::initialize()
 	if (!renderer_.initialize(hwnd_, width, height,
 #ifdef _DEBUG
 		// 通常起動ではDebug Layerの大きな初期化負荷を避け、VSデバッグ実行時だけ有効にする。
-		IsDebuggerPresent() != FALSE
+		IsDebuggerPresent() != FALSE || GetEnvironmentVariableW(L"JISAKU_GPU_VALIDATION", nullptr, 0) != 0
 #else
 		false
 #endif
 	)) { startup_error_code_ = 11; return false; }
 	if (!model_renderer_.initialize(renderer_.device())) { startup_error_code_ = 120 + model_renderer_.initialization_error(); return false; }
+	if (!combat_vfx_renderer_.initialize(renderer_.device())) { startup_error_code_=23; return false; }
 	if (!sun_shadow_.initialize(renderer_.device())) { startup_error_code_ = 19; return false; }
 	if (!scene_geometry_.initialize(renderer_.device())) { startup_error_code_ = 21; return false; }
 	const auto [target_width, target_height] = scene_target_size(width, height);
@@ -91,6 +90,13 @@ bool native_preview12::initialize()
 	if (!game_target_.initialize(renderer_.device(), target_width, target_height)) { startup_error_code_ = 18; return false; }
 	if (!ssr_.initialize(renderer_.device())) { startup_error_code_ = 14; return false; }
 	model_resources_.initialize(renderer_.device());
+    // COLLIDER_MESH Physicsは描画器を持たず Asset共有の三角形だけを取得する
+    physics_system_.set_mesh_source([this](scene_entity id) -> const collider_mesh_geometry* {
+        const auto* renderer = scene_.renderer(id);
+        if (!renderer) return nullptr;
+        const auto model = model_resources_.find(renderer->asset_path);
+        return model ? &model->collision_mesh() : nullptr;
+    });
 	const std::filesystem::path candidates[]{
 		L".\\resources\\gltf\\CesiumMan\\CesiumMan.gltf",
 		L".\\Rendering\\resources\\gltf\\CesiumMan\\CesiumMan.gltf" };
@@ -107,21 +113,25 @@ bool native_preview12::initialize()
 	initial_renderer.visible = true;
 	scene_.add_animation(selected_entity_);
 	// 初期モデルは確認用Asset。照明は画像不要の手続き環境光から始める。
-	request_model_load(initial_model_path.string(), false);
-	const std::filesystem::path asset_candidates[]{ L".\\resources\\gltf", L".\\Rendering\\resources\\gltf" };
+	if (startup_scene_.empty()) request_model_load(initial_model_path.string(), false);
+	const std::filesystem::path asset_candidates[]{L"resources/scenes",L"Rendering/resources/scenes",L"resources/gltf",L"Rendering/resources/gltf"};
 	for (const auto& path : asset_candidates)
 		if (std::filesystem::exists(path)) { asset_browser_directory_ = path.lexically_normal().string(); break; }
 
-#ifdef USE_IMGUI
 	IMGUI_CHECKVERSION();
 	ImGui::CreateContext();
-	ImGui::GetIO().IniFilename = nullptr;
+#ifdef USE_IMGUI
+    ImGui::GetIO().IniFilename = "editor-layout.ini";
+    ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+#else
+    ImGui::GetIO().IniFilename = nullptr;
+#endif
 	ImGui::GetIO().Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\meiryo.ttc", 15.0f, nullptr, glyphRangesJapanese);
 	ImGui::StyleColorsDark();
 	if (!ImGui_ImplWin32_Init(hwnd_)) { startup_error_code_ = 16; return false; }
 	if (!imgui_.initialize(renderer_.device(), directx12_renderer::frame_count,
 		directx12_renderer::color_format)) { startup_error_code_ = 17; return false; }
-#endif
+    if (!startup_scene_.empty() && !load_scene(startup_scene_)) { startup_error_code_ = 24; shutdown(); return false; }
 	startup_error_code_ = 0;
 	return true;
 }
@@ -291,13 +301,31 @@ void native_preview12::request_map_placement(const std::string& asset, const flo
 
 int native_preview12::run()
 {
-	if (!initialize()) return startup_error_code_;
+    // PERF_LOAD_PROFILE 計測時だけ記録する 初期化と転送完了後のフレームを分けて測る
+    const auto launch = std::chrono::steady_clock::now();
+    const bool profile = GetEnvironmentVariableW(L"JISAKU_LOAD_PROFILE", nullptr, 0) != 0;
+    const bool benchmark = profile && GetEnvironmentVariableW(L"JISAKU_LOAD_BENCHMARK", nullptr, 0) != 0;
+    const bool display_wait = !benchmark || GetEnvironmentVariableW(L"JISAKU_LOAD_VISIBLE", nullptr, 0) != 0;
+    const auto elapsed_ms = [&] {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - launch).count();
+    };
+    if (profile) std::ofstream("load-profile.tsv", std::ios::trunc) << "phase\tstatus\tms\tasset\n";
+    if (!initialize()) return startup_error_code_;
+    if (profile) std::ofstream("load-profile.tsv", std::ios::app) << "initialize\tok\t" << elapsed_ms() << '\n';
+    bool recorded_ready = false;
+    bool recorded_first = false;
+    int ready_frames = 0;
+    double fps_start_ms = 0;
+    double previous_frame_ms = 0;
+    std::vector<double> frame_samples;
+    if (benchmark) frame_samples.reserve(120);
 	MSG message{};
 	auto previous = std::chrono::steady_clock::now();
 	while (message.message != WM_QUIT)
 	{
 		// Present待ちの渋滞を作らず、入力を表示可能なフレームの直前で取得する。
-		renderer_.wait_for_frame_latency();
+		// PERF_LOAD_PROFILE 非表示計測ではDXGIの表示待ちを省く Frame ResourceのFenceでGPUと同期する
+        if (display_wait) renderer_.wait_for_frame_latency();
 		// 入力は1フレームにまとめて処理する。1件ごとにcontinueすると、マウス移動中は
 		// 入力処理と画面待ちだけを繰り返し、update/renderへ到達しにくくなる。
 		// 上限を設け、入力が届き続ける場合も描画時間を確保する。残りは次フレームで処理する。
@@ -315,8 +343,53 @@ int native_preview12::run()
 		const auto now = std::chrono::steady_clock::now();
 		const float elapsed = (std::min)(0.1f, std::chrono::duration<float>(now - previous).count());
 		previous = now;
-		update(elapsed);
-		render();
+        update(elapsed);
+        render();
+        if (profile && !recorded_first) {
+            recorded_first = true;
+            std::ofstream("load-profile.tsv", std::ios::app) << "first_frame\tok\t" << elapsed_ms() << '\n';
+        }
+        if (profile && !recorded_ready && !model_resources_.loading() && !terrain_editor_.apply_requested && !terrain_build_.valid()) {
+            recorded_ready = true;
+            std::ofstream("load-profile.tsv", std::ios::app) << "initial_assets\t"
+                << (model_resources_.last_error().empty() ? "ok" : "error") << '\t' << elapsed_ms() << '\n';
+        }
+        if (benchmark && recorded_ready) ++ready_frames;
+        if (ready_frames == 31) fps_start_ms = previous_frame_ms = elapsed_ms();
+        if (ready_frames > 31) {
+            const double current = elapsed_ms();
+            frame_samples.push_back(current - previous_frame_ms);
+            previous_frame_ms = current;
+        }
+        if (ready_frames == 151) {
+            const double measured_ms = previous_frame_ms - fps_start_ms;
+            std::sort(frame_samples.begin(), frame_samples.end());
+            const auto p95 = frame_samples.at(113);
+            RECT client{};
+            GetClientRect(hwnd_, &client);
+            std::ofstream("load-profile.tsv", std::ios::app) << "frames\t120\t" << measured_ms
+                << "\tavg_fps=" << 120000.0 / measured_ms << "\tp95_ms=" << p95
+                << "\tclient=" << client.right << 'x' << client.bottom << '\n';
+            renderer_.wait_idle();
+            unsigned errors = 0;
+            Microsoft::WRL::ComPtr<ID3D12InfoQueue> info;
+            if (SUCCEEDED(renderer_.device()->get()->QueryInterface(IID_PPV_ARGS(info.GetAddressOf())))) {
+                for (UINT64 i = 0; i < info->GetNumStoredMessages(); ++i) {
+                    SIZE_T bytes = 0;
+                    if (FAILED(info->GetMessage(i, nullptr, &bytes))) continue;
+                    std::vector<unsigned char> storage(bytes);
+                    auto* entry = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+                    if (SUCCEEDED(info->GetMessage(i, entry, &bytes)) &&
+                        (entry->Severity == D3D12_MESSAGE_SEVERITY_ERROR || entry->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION)) {
+                        ++errors;
+                        std::ofstream("load-profile.tsv", std::ios::app) << "gpu_error\t" << entry->pDescription << '\n';
+                    }
+                }
+                std::ofstream("load-profile.tsv", std::ios::app) << "gpu_errors\t" << errors << '\n';
+            }
+            message.wParam = errors ? 25 : 0;
+            break;
+        }
 		fps_elapsed_ += elapsed;
 		++fps_frames_;
 		if (fps_elapsed_ >= 0.5f)
@@ -345,12 +418,67 @@ int native_preview12::run()
 	return static_cast<int>(message.wParam);
 }
 
+// 保存中の半端な内容を避け、同じ内容を2回観測して適用する。
+// render前にGPU完了を待つため、記録中・実行中のPSOを破棄しない。
+void native_preview12::update_shader_reload(float elapsed)
+{
+#ifdef USE_IMGUI
+	shader_watch_elapsed_ += elapsed;
+	const bool forced = shader_reload_requested_;
+	if (!forced && (!shader_auto_reload_ || shader_watch_elapsed_ < 0.5f)) return;
+	shader_watch_elapsed_ = 0;
+	shader_reload_requested_ = false;
+	std::ifstream file("Shaders/HotReload/Model.hlsl", std::ios::binary);
+	if (!file) { shader_reload_status_ = u8"Model.hlslを開けません。作業ディレクトリをRenderingにしてください。"; return; }
+	const std::string source((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+	if (!forced && source == shader_observed_source_) return;
+	if (!forced && source != shader_pending_source_) { shader_pending_source_ = source; return; }
+	shader_observed_source_ = source;
+	shader_pending_source_ = source;
+	std::string diagnostics;
+	renderer_.wait_idle();
+	if (model_renderer_.reload_shader(source, diagnostics))
+		shader_reload_status_ = u8"モデル用シェーダーを反映しました。";
+	else shader_reload_status_ = std::string(u8"反映失敗：直前の描画を継続します。\n") + diagnostics;
+#endif
+}
+
+// 共有HLSLの保存を監視する。2回連続で同じ内容なら、記録前の安全な位置で差し替える。
+void native_preview12::update_vfx_reload(float elapsed)
+{
+#ifdef USE_IMGUI
+    vfx_watch_elapsed_+=elapsed;
+    const bool force=vfx_reload_requested_;
+    if (!force && (!vfx_auto_reload_ || vfx_watch_elapsed_<0.5f)) return;
+    vfx_watch_elapsed_=0; vfx_reload_requested_=false;
+    const std::string source=combat_vfx_renderer12::read_shader();
+    if (!force && source==vfx_observed_source_) return;
+    if (!force && source!=vfx_pending_source_) { vfx_pending_source_=source; return; }
+    vfx_observed_source_=vfx_pending_source_=source;
+    renderer_.wait_idle();
+    std::string diagnostics;
+    combat_vfx_renderer_.reload_shader(source,diagnostics);
+#endif
+}
+
 void native_preview12::update(float elapsed_time)
 {
 	// 【System追加位置】非同期完了をMain Threadへ反映してからゲームSystemを更新する。
 	// 物理→当たり判定→Animationのように依存がある場合は、この並びを実行順として明示する。
 	// System実行中にEntityを大量追加・削除する場合は、要求を一旦Queueへ貯めて更新後に反映する。
+	update_shader_reload(elapsed_time);
+	update_vfx_reload(elapsed_time);
 	poll_model_load();
+    apply_terrain_edit();
+    physics_system_.set_terrain(&applied_terrain_);
+    // TERRAIN_WETNESS 雨量を目標に毎フレーム少しずつ更新する
+    // 雨を止めても濡れは残り 乾く時間に合わせて減る
+    if(const auto* light=scene_.directional_light(light_entity_)) {
+        const float target=(std::clamp)(light->rain,0.f,1.f);
+        const float seconds=target>terrain_wetness_?light->wet_seconds:light->dry_seconds;
+        const float step=elapsed_time/(std::max)(seconds,.1f);
+        terrain_wetness_+=(std::clamp)(target-terrain_wetness_,-step,step);
+    }
 	load_optional_environment();
 	const UINT width = pending_width_.exchange(0, std::memory_order_acq_rel);
 	const UINT height = pending_height_.exchange(0, std::memory_order_acq_rel);
@@ -363,9 +491,15 @@ void native_preview12::update(float elapsed_time)
 		scene_display_target_.resize(target_width, target_height);
 		game_target_.resize(target_width, target_height);
 	}
-	const float scene_delta = (walk_test_ && player_paused_) ? 0.0f : (play_mode_ ? elapsed_time : (step_requested_ ? 1.0f / 60.0f : 0.0f));
+	const bool awaiting_initial_terrain=terrain_editor_.document.enabled && !applied_terrain_.enabled && (terrain_editor_.apply_requested || terrain_build_.valid());
+    const float scene_delta = (awaiting_initial_terrain || (walk_test_ && player_paused_)) ? 0.0f : (play_mode_ ? elapsed_time : (step_requested_ ? 1.0f / 60.0f : 0.0f));
 	// 新しいゲームSystemは原則この付近から呼ぶ。Pause中に動かすEditor処理にはelapsed_time、
 	// ゲーム時間に従う処理にはscene_deltaを渡して、Pause/Stepの挙動を統一すること。
+	// VFX時間はupdateで一度だけ進め、Scene/Gameの複数描画で共有する。
+    combat_vfx_system_.update(scene_,(!walk_test_ && !play_mode_ && vfx_preview_paused_)?elapsed_time:scene_delta);
+    scene_.for_each<script_component>([&](scene_entity id,script_component& c){
+        scene_script_registry<scene_registry,scene_entity>::update(scene_,id,c,scene_delta);
+    });
 	animation_system_.update(scene_, model_resources_, scene_delta);
 	if (walk_test_)
 	{
@@ -519,6 +653,7 @@ void native_preview12::new_scene()
 	push_undo();
 	renderer_.wait_idle();
 	scene_.clear();
+    terrain_editor_.document=terrain_document{};applied_terrain_=terrain_document{};terrain_wetness_=0.f;terrain_editor_.apply_requested=true;
 	animation_system_.clear();
 	physics_system_.clear();
 	create_scene_services();
@@ -530,6 +665,7 @@ native_preview12::editor_snapshot native_preview12::capture_snapshot() const
 {
 	editor_snapshot snapshot;
 	snapshot.scene = scene_;
+    snapshot.terrain=terrain_editor_.document;
 	snapshot.selected = selected_entity_;
 	snapshot.camera = camera_entity_;
 	snapshot.light = light_entity_;
@@ -542,6 +678,7 @@ native_preview12::editor_snapshot native_preview12::capture_snapshot() const
 void native_preview12::restore_snapshot(const editor_snapshot& snapshot)
 {
 	scene_ = snapshot.scene;
+    terrain_editor_.document=snapshot.terrain;terrain_editor_.apply_requested=true;
 	selected_entity_ = snapshot.selected;
 	camera_entity_ = snapshot.camera;
 	light_entity_ = snapshot.light;
@@ -555,7 +692,7 @@ void native_preview12::restore_snapshot(const editor_snapshot& snapshot)
 
 void native_preview12::start_walk_test()
 {
-	if (walk_test_ || model_resources_.loading() || !pending_map_placements_.empty()) return;
+	if (walk_test_ || model_resources_.loading() || terrain_editor_.apply_requested || terrain_build_.valid() || !pending_map_placements_.empty()) return;
 	// 物理で動く箱・プレイヤー・カメラをまとめて退避し、停止時に編集状態へ戻す。
 	auto snapshot=std::make_unique<editor_snapshot>(capture_snapshot());
 	if (!playtest_system_.begin(scene_)) { editor_error_=u8"有効なCollider・Character Controller・Playtest Controllerを持つ操作用Entityを1つ用意してください。"; return; }
@@ -667,7 +804,13 @@ void native_preview12::focus_selected()
 	auto* transform = scene_.transform(selected_entity_);
 	auto* renderer = scene_.renderer(selected_entity_);
 	auto* camera = scene_.camera(camera_entity_);
-	if (!transform || !renderer || !camera) return;
+	if (!transform || !camera) return;
+    if (const auto* vfx=scene_.get<combat_vfx_emitter_component>(selected_entity_); vfx && !renderer) {
+        std::copy(transform->position,transform->position+3,camera->target);
+        camera->distance=(std::max)(2.0f,(std::max)(vfx->size[0],vfx->size[1])*2.0f);
+        return;
+    }
+    if (!renderer) return;
 	if (auto model = model_resources_.find(renderer->asset_path))
 	{
 		const auto& minimum = model->bounds_min();
@@ -715,11 +858,16 @@ bool native_preview12::browse_scene(bool save_dialog)
 	OPENFILENAMEW dialog{};
 	dialog.lStructSize = sizeof(dialog);
 	dialog.hwndOwner = hwnd_;
-	dialog.lpstrFilter = L"Jisaku Scene (*.jscene)\0*.jscene\0All Files (*.*)\0*.*\0";
+	dialog.lpstrFilter = L"Scene JSON (*.json;*.jscene)\0*.json;*.jscene\0All Files (*.*)\0*.*\0";
 	dialog.lpstrFile = filename;
 	dialog.nMaxFile = _countof(filename);
-	dialog.lpstrDefExt = L"jscene";
-	dialog.Flags = OFN_PATHMUSTEXIST | (save_dialog ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST);
+	dialog.lpstrDefExt = L"json";
+    // PROJECT_SCENES 通常のSceneをまとめる場所を開く
+    // ダイアログで別の場所へ移動してもモデルの相対パスは同じ場所から引く
+    std::error_code error;
+    const auto scene_dir=std::filesystem::absolute(L"resources/scenes",error);
+    if(!error && std::filesystem::is_directory(scene_dir,error)) dialog.lpstrInitialDir=scene_dir.c_str();
+	dialog.Flags = OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | (save_dialog ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST);
 	const BOOL selected = save_dialog ? GetSaveFileNameW(&dialog) : GetOpenFileNameW(&dialog);
 	if (!selected) return false;
 	return save_dialog ? save_scene(wide_to_ansi(filename)) : load_scene(wide_to_ansi(filename));
@@ -752,7 +900,7 @@ bool native_preview12::save_prefab(const std::string& filename, scene_entity ent
 	const auto* name = scene_.name(entity);
 	const auto* transform = scene_.transform(entity);
 	const auto* renderer = scene_.renderer(entity);
-	if (filename.empty() || !transform || !renderer) return false;
+	if (filename.empty() || !transform || (!renderer && !scene_.get<combat_vfx_emitter_component>(entity) && !scene_.get<canvas_widget_component>(entity))) return false;
 	const auto* animation = scene_.animation(entity);
 	json root{
 		{"format", "JisakuEnginePrefab"}, {"version", 1},
@@ -762,9 +910,12 @@ bool native_preview12::save_prefab(const std::string& filename, scene_entity ent
 				{"position", {transform->position[0], transform->position[1], transform->position[2]}},
 				{"rotation", {transform->rotation[0], transform->rotation[1], transform->rotation[2]}},
 				{"scale3", {transform->scale3[0], transform->scale3[1], transform->scale3[2]}}}},
-			{"model_renderer", {{"asset", renderer->asset_path}, {"visible", renderer->visible}}}
+			{"model_renderer", {{"asset", renderer?renderer->asset_path:std::string{}}, {"visible", renderer?renderer->visible:false}}}
 		}}
 	};
+    if (!renderer) root["entity"].erase("model_renderer");
+    save_entity_features(scene_,entity,root["entity"]);
+    if (const auto* vfx=scene_.get<combat_vfx_emitter_component>(entity)) root["entity"]["combat_vfx"]=save_combat_vfx(*vfx);
 	if (animation)
 		root["entity"]["animation"] = {{"clip", animation->clip}, {"time", animation->time},
 			{"playing", animation->playing}, {"loop", animation->loop}, {"speed", animation->speed}};
@@ -825,9 +976,10 @@ bool native_preview12::load_prefab(const std::string& filename)
 		if (root.value("format", "") != "JisakuEnginePrefab" || !root.contains("entity")) return false;
 		const json& value = root["entity"];
 		const std::string asset = value.value("model_renderer", json::object()).value("asset", "");
-		if (asset.empty()) return false;
+		if (asset.empty() && !value.contains("combat_vfx") && !value.contains("canvas_widget")) return false;
 		push_undo();
 		const scene_entity entity = scene_.create_entity(value.value("name", "Prefab"));
+		load_entity_features(scene_,entity,value);
 		auto& transform = scene_.add_transform(entity);
 		auto read3 = [](const json& source, float target[3]) {
 			if (source.is_array()) for (std::size_t i = 0; i < 3 && i < source.size(); ++i) target[i] = source[i].get<float>();
@@ -839,9 +991,12 @@ bool native_preview12::load_prefab(const std::string& filename)
 			read3(value["transform"].value("scale3", json::array()), transform.scale3);
 			transform.scale = (transform.scale3[0] + transform.scale3[1] + transform.scale3[2]) / 3.0f;
 		}
-		auto& renderer = scene_.add_model_renderer(entity);
-		renderer.asset_path = asset;
-		renderer.visible = value["model_renderer"].value("visible", true);
+        if (!asset.empty()) {
+            auto& renderer=scene_.add_model_renderer(entity);
+            renderer.asset_path=asset;
+            renderer.visible=value["model_renderer"].value("visible",true);
+        }
+        if (value.contains("combat_vfx")) scene_.add<combat_vfx_emitter_component>(entity)=load_combat_vfx(value["combat_vfx"]);
 		if (value.contains("animation"))
 		{
 			auto& animation = scene_.add_animation(entity);
@@ -890,7 +1045,7 @@ bool native_preview12::load_prefab(const std::string& filename)
 		{
 			const json& source = value["collider"];
 			auto& collider = scene_.add_collider(entity);
-			collider.shape = static_cast<collider_shape>((std::clamp)(source.value("shape", 0), 0, 2));
+			collider.shape = static_cast<collider_shape>((std::clamp)(source.value("shape", 0), 0, 3));
 			read3(source.value("center", json::array()), collider.center);
 			read3(source.value("half_extents", json::array()), collider.half_extents);
 			collider.radius = source.value("radius", collider.radius); collider.height = source.value("height", collider.height);
@@ -918,7 +1073,7 @@ bool native_preview12::load_prefab(const std::string& filename)
 			controller.step_height = source.value("step_height", controller.step_height); controller.enabled = source.value("enabled", controller.enabled);
 		}
 		scene_.add_prefab(entity).source_path = filename;
-		request_model_load(asset, false);
+		if (!asset.empty()) request_model_load(asset, false);
 		selected_entity_ = entity;
 		return true;
 	}
@@ -937,6 +1092,7 @@ bool native_preview12::save_scene(const std::string& filename)
 	json root;
 	root["format"] = "JisakuEngineScene";
 	root["version"] = 1;
+    root["terrain"]=terrain_editor_.document.save();
 	map_editor_system_.sanitize();
 	const auto& tools=map_editor_system_.settings();
 	root["editor"]={{"start_paused",!play_mode_},{"snap",tools.snap_to_grid},{"grid_size",tools.grid_size},
@@ -962,6 +1118,8 @@ bool native_preview12::save_scene(const std::string& filename)
 			{"ground_color", {directional_light->ground_color[0],directional_light->ground_color[1],directional_light->ground_color[2]}},
 			{"ambient_intensity", directional_light->ambient_intensity}, {"shadows", directional_light->shadows},
 			{"shadow_strength", directional_light->shadow_strength}, {"shadow_distance", directional_light->shadow_distance},
+			{"cloud_coverage", directional_light->cloud_coverage}, {"rain", directional_light->rain},
+            {"wet_seconds", directional_light->wet_seconds}, {"dry_seconds", directional_light->dry_seconds}, {"puddle_amount", directional_light->puddle_amount},
 			{"shadow_bias", directional_light->shadow_bias}}}
 	});
 	root["entities"].push_back({ {"name", "Post Process Volume"},
@@ -980,12 +1138,33 @@ bool native_preview12::save_scene(const std::string& filename)
 			{"color", {floor->color[0], floor->color[1], floor->color[2]}}
 		}}
 	});
+    root["entities"].push_back({{"name", "Rendering Settings"}, {"rendering_settings", json::object()}});
+    const scene_entity services[]{camera_entity_, light_entity_, reflection_floor_entity_,
+        post_process_entity_, rendering_settings_entity_};
+    const char* service_keys[]{"camera","directional_light","reflection_floor","post_process","rendering_settings"};
+    for (size_t i = 0; i < std::size(services); ++i)
+        for (auto& saved : root["entities"])
+            if (saved.contains(service_keys[i])) save_entity_features(scene_, services[i], saved);
 	for (const scene_entity entity : scene_.entities())
 	{
 		const auto* name = scene_.name(entity);
 		const auto* transform = scene_.transform(entity);
 		const auto* renderer = scene_.renderer(entity);
-		if (!transform || !renderer) continue;
+        const auto* vfx=scene_.get<combat_vfx_emitter_component>(entity);
+        if (transform && (vfx || scene_.get<canvas_widget_component>(entity)) && !renderer) {
+            json saved = {{"name", name ? name->value : "Entity"}};
+            saved["transform"] = {
+                {"position", transform->position},
+                {"rotation", transform->rotation},
+                {"scale3", transform->scale3}
+            };
+            if (vfx) saved["combat_vfx"] = save_combat_vfx(*vfx);
+            if (const auto* tag=scene_.gameplay_tag(entity)) saved["gameplay_tag"]=tag->value;
+            save_entity_features(scene_,entity,saved);
+            root["entities"].push_back(std::move(saved));
+            continue;
+        }
+		if (!transform || !renderer || renderer->asset_path==terrain_editor::mesh_path) continue;
 		const auto* animation = scene_.animation(entity);
 		const float uniform_scale = (transform->scale3[0] + transform->scale3[1] + transform->scale3[2]) / 3.0f;
 		root["entities"].push_back({
@@ -1000,6 +1179,8 @@ bool native_preview12::save_scene(const std::string& filename)
 					{"playing", animation ? animation->playing : false}, {"loop", animation ? animation->loop : true},
 					{"speed", animation ? animation->speed : 1.0f}}}
 			});
+		save_entity_features(scene_,entity,root["entities"].back());
+		if (vfx) root["entities"].back()["combat_vfx"]=save_combat_vfx(*vfx);
 		if (const auto* controller = scene_.animation_controller(entity))
 		{
 			json& saved = root["entities"].back()["animation_controller"];
@@ -1065,14 +1246,20 @@ bool native_preview12::load_scene(const std::string& filename)
 		if (root.value("format", "") != "JisakuEngineScene" || !root.contains("entities")) return false;
 		push_undo();
 		scene_.clear();
+        terrain_editor_.document=root.contains("terrain")?terrain_document::load(root["terrain"]):terrain_document{};terrain_editor_.apply_requested=true;
+        applied_terrain_=terrain_document{};
+        terrain_wetness_=0.f;
 		animation_system_.clear();
 		physics_system_.clear();
 		create_scene_services();
 		selected_entity_ = null_scene_entity;
 		for (const json& entity : root["entities"])
 		{
+            if (entity.contains("rendering_settings"))
+                load_entity_features(scene_, rendering_settings_entity_, entity);
 			if (entity.contains("camera"))
 			{
+                load_entity_features(scene_, camera_entity_, entity);
 				const json& camera = entity["camera"];
 				auto& component = *scene_.camera(camera_entity_);
 				component.distance = camera.value("distance", component.distance);
@@ -1085,6 +1272,7 @@ bool native_preview12::load_scene(const std::string& filename)
 			}
 			if (entity.contains("reflection_floor"))
 			{
+                load_entity_features(scene_, reflection_floor_entity_, entity);
 				const json& reflection = entity["reflection_floor"];
 				auto& component = *scene_.reflection_floor(reflection_floor_entity_);
 				component.strength = reflection.value("strength", component.strength);
@@ -1107,6 +1295,7 @@ bool native_preview12::load_scene(const std::string& filename)
 			}
 			if (entity.contains("directional_light"))
 			{
+                load_entity_features(scene_, light_entity_, entity);
 				const json& source_light = entity["directional_light"];
 				auto& component = *scene_.directional_light(light_entity_);
 				component.enabled = source_light.value("enabled", component.enabled);
@@ -1115,6 +1304,11 @@ bool native_preview12::load_scene(const std::string& filename)
 				component.shadows = source_light.value("shadows",component.shadows);
 				component.shadow_strength = source_light.value("shadow_strength",component.shadow_strength);
 				component.shadow_distance = source_light.value("shadow_distance",component.shadow_distance);
+				component.cloud_coverage = source_light.value("cloud_coverage",component.cloud_coverage);
+				component.rain = source_light.value("rain",component.rain);
+                component.wet_seconds = source_light.value("wet_seconds",component.wet_seconds);
+                component.dry_seconds = source_light.value("dry_seconds",component.dry_seconds);
+                component.puddle_amount = source_light.value("puddle_amount",component.puddle_amount);
 				component.shadow_bias = source_light.value("shadow_bias",component.shadow_bias);
 				auto read_light_color = [&](const char* key, float target[3])
 				{
@@ -1129,6 +1323,7 @@ bool native_preview12::load_scene(const std::string& filename)
 			}
 			if (entity.contains("post_process"))
 			{
+                load_entity_features(scene_, post_process_entity_, entity);
 				const auto& source = entity["post_process"];
 				auto& component = *scene_.post_process(post_process_entity_);
 				component.exposure = source.value("exposure",component.exposure);
@@ -1136,10 +1331,27 @@ bool native_preview12::load_scene(const std::string& filename)
 				component.ao_strength = source.value("ao_strength",component.ao_strength);
 				component.ao_radius = source.value("ao_radius",component.ao_radius);
 			}
+            if ((entity.contains("combat_vfx") || entity.contains("canvas_widget")) && !entity.contains("model_renderer")) {
+                const scene_entity id=scene_.create_entity(entity.value("name","Combat VFX"));
+                auto& transform=scene_.add_transform(id);
+                load_entity_features(scene_,id,entity);
+                const auto tr=entity.value("transform",json::object());
+                auto read3=[](const json& a,float v[3]) { if(a.is_array()) for(size_t i=0;i<3 && i<a.size();++i) v[i]=a[i].get<float>(); };
+                read3(tr.value("position",json::array()),transform.position);
+                read3(tr.value("rotation",json::array()),transform.rotation);
+                read3(tr.value("scale3",json::array()),transform.scale3);
+                transform.scale=(transform.scale3[0]+transform.scale3[1]+transform.scale3[2])/3;
+                if (entity.contains("combat_vfx")) scene_.add<combat_vfx_emitter_component>(id)=load_combat_vfx(entity["combat_vfx"]);
+                if (entity.contains("gameplay_tag")) scene_.add_gameplay_tag(id).value=entity.value("gameplay_tag","Untagged");
+                if (selected_entity_==null_scene_entity) selected_entity_=id;
+                continue;
+            }
 			if (!entity.contains("model_renderer")) continue;
 			const std::string asset = entity["model_renderer"].value("asset", "");
+            if (asset==terrain_editor::mesh_path) continue;
 			const scene_entity model_entity = scene_.create_entity(
 				entity.value("name", std::filesystem::path(asset).filename().string()));
+			load_entity_features(scene_,model_entity,entity);
 			auto& transform_component = scene_.add_transform(model_entity);
 			auto& renderer_component = scene_.add_model_renderer(model_entity);
 			renderer_component.asset_path = asset;
@@ -1204,7 +1416,7 @@ bool native_preview12::load_scene(const std::string& filename)
 			{
 				const json& source = entity["collider"];
 				auto& collider = scene_.add_collider(model_entity);
-				collider.shape = static_cast<collider_shape>((std::clamp)(source.value("shape", 0), 0, 2));
+				collider.shape = static_cast<collider_shape>((std::clamp)(source.value("shape", 0), 0, 3));
 				auto read3 = [](const json& value, float target[3]) { if (value.is_array()) for (std::size_t i = 0; i < 3 && i < value.size(); ++i) target[i] = value[i].get<float>(); };
 				read3(source.value("center", json::array()), collider.center); read3(source.value("half_extents", json::array()), collider.half_extents);
 				collider.radius = source.value("radius", collider.radius); collider.height = source.value("height", collider.height);
@@ -1230,6 +1442,7 @@ bool native_preview12::load_scene(const std::string& filename)
 				controller.slope_limit_degrees = source.value("slope_limit", controller.slope_limit_degrees);
 				controller.step_height = source.value("step_height", controller.step_height); controller.enabled = source.value("enabled", controller.enabled);
 			}
+			if (entity.contains("combat_vfx")) scene_.add<combat_vfx_emitter_component>(model_entity)=load_combat_vfx(entity["combat_vfx"]);
 			if (!asset.empty())
 			{
 				request_model_load(asset, false);
@@ -1298,9 +1511,10 @@ void native_preview12::render()
 	if (const auto* selected_transform = scene_.transform(selected_entity_)) world = make_world(*selected_transform);
 	else XMStoreFloat4x4(&world, XMMatrixIdentity());
 	XMStoreFloat4x4(&view, XMMatrixLookAtLH(eye, target, XMVectorSet(0, 1, 0, 0)));
-	XMStoreFloat4x4(&projection, XMMatrixPerspectiveFovLH(XMConvertToRadians(camera.fov_degrees), aspect, 0.05f, 200.0f));
+	XMStoreFloat4x4(&projection, XMMatrixPerspectiveFovLH(XMConvertToRadians(camera.fov_degrees), aspect, 0.05f, applied_terrain_.enabled ? (std::max)(200.f, applied_terrain_.size * 2.f) : 200.f));
 
 	model_renderer_.begin_frame(renderer_.frame_index());
+	combat_vfx_renderer_.begin_frame(renderer_.frame_index());
 	scene_geometry_.begin_frame(renderer_.frame_index());
 	// 光源から見た深度を先に作る。影用にも通常表示と同じEntityのAnimation Poseを渡し、
 	// キャラクター本体と影が別の時刻で動くことを防ぐ。1枚の影MapをScene/Gameで共有する。
@@ -1309,7 +1523,7 @@ void native_preview12::render()
 	sun = XMVector3Normalize(sun);
 	XMFLOAT3 normalized_sun{};
 	XMStoreFloat3(&normalized_sun,sun);
-	const float shadow_extent = (std::clamp)(light.shadow_distance, 4.0f, 100.0f);
+	const float shadow_extent = (std::clamp)(light.shadow_distance, 4.0f, 640.0f);
 	const XMVECTOR light_up = std::abs(XMVectorGetY(sun)) > 0.95f ? XMVectorSet(0,0,1,0) : XMVectorSet(0,1,0,0);
 	const XMMATRIX shadow_view_matrix = XMMatrixLookAtLH(target + sun * shadow_extent * 2.0f, target, light_up);
 	XMMATRIX shadow_projection_matrix = XMMatrixOrthographicLH(shadow_extent, shadow_extent, 0.1f, shadow_extent * 4.0f);
@@ -1324,9 +1538,13 @@ void native_preview12::render()
 	XMStoreFloat4x4(&shadow_projection, shadow_projection_matrix);
 	lighting_constants12 lighting{};
 	XMStoreFloat4x4(&lighting.light_view_projection, shadow_view_matrix * shadow_projection_matrix);
-	lighting.sun_color_intensity = { light.color[0], light.color[1], light.color[2], light.enabled ? (std::max)(light.intensity,0.0f) : 0.0f };
+	const float rain = (std::clamp)(light.rain,0.f,1.f);
+    const float cloud = (std::max)(rain*.9f,(std::clamp)(light.cloud_coverage,0.f,1.f));
+    const float seconds = float(GetTickCount64() % 3600000ull)*.001f;
+    lighting.weather = {cloud,rain,seconds,terrain_wetness_};
+	lighting.sun_color_intensity = { light.color[0], light.color[1], light.color[2], light.enabled ? (std::max)(light.intensity,0.0f) * (1.f-rain*.81f) : 0.0f };
 	lighting.sky_color_intensity = { light.sky_color[0], light.sky_color[1], light.sky_color[2], (std::max)(light.ambient_intensity,0.0f) };
-	lighting.ground_color_intensity = { light.ground_color[0], light.ground_color[1], light.ground_color[2], 0.0f };
+	lighting.ground_color_intensity = { light.ground_color[0], light.ground_color[1], light.ground_color[2], (std::clamp)(light.puddle_amount,0.f,1.f) };
 	lighting.shadow_parameters = { light.enabled && light.shadows ? (std::clamp)(light.shadow_strength,0.0f,1.0f) : 0.0f,
 		(std::clamp)(light.shadow_bias,0.0f,0.01f), 1.0f/sun_shadow_map12::resolution, 0.015f };
 	XMStoreFloat4(&lighting.sun_direction, sun);
@@ -1375,7 +1593,8 @@ void native_preview12::render()
 	bool preview_rendered=false;
 	auto render_scene_image=[&](bool show_preview)
 	{
-	scene_target_.begin(commands, clear);
+	const float hdr_clear[]{0,0,0,1}; // 空はSSRの合成時に描き、ここにはVFXの加算色を残す。
+	scene_target_.begin(commands, hdr_clear);
 	if (floor.enabled) scene_geometry_.render_floor(commands, view, projection, floor.height,
 		{ floor.color[0], floor.color[1], floor.color[2] }, reflection_target_.color_srv(),
 		scene_target_.width(), scene_target_.height(),
@@ -1391,6 +1610,12 @@ void native_preview12::render()
 			preview_rendered=true;
 		}
 	}
+    // HDRの色だけへ加算。モデル法線を壊さず、既存深度で壁の裏を隠す。
+    const auto vfx_rtv=scene_target_.rtv(), vfx_dsv=scene_target_.dsv();
+    commands->OMSetRenderTargets(1,&vfx_rtv,FALSE,&vfx_dsv);
+    scene_.for_each<transform_component,combat_vfx_emitter_component>([&](scene_entity,const auto& tr,const auto& e) {
+        combat_vfx_renderer_.render(commands,tr,e,view,projection);
+    });
 	scene_target_.end(commands);
 	};
 	render_scene_image(true);
@@ -1423,17 +1648,18 @@ void native_preview12::render()
 	ImGuizmo::BeginFrame();
 	const ImVec2 display = ImGui::GetIO().DisplaySize;
 	const float toolbar_height = 40.0f;
-	const float side_width = (std::max)(320.0f, display.x * 0.28f);
-	const float view_width = (std::max)(1.0f, display.x - side_width);
-	const float view_height = (std::max)(1.0f, (display.y - toolbar_height) * 0.5f);
-	const ImGuiWindowFlags fixed = ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
-		ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoBringToFrontOnFocus;
+    const float left_width=200.0f, side_width=(std::max)(280.0f,display.x*.23f);
+    const float bottom_height=(std::min)(200.0f,display.y*.26f);
+    const float view_width=(std::max)(1.0f,display.x-left_width-side_width);
+    const float view_height=(std::max)(1.0f,display.y-toolbar_height-bottom_height);
+	editor_docking::begin(toolbar_height);
+    const ImGuiWindowFlags fixed = ImGuiWindowFlags_NoCollapse;
 
 	ImGui::SetNextWindowPos(ImVec2(0, 0));
 	ImGui::SetNextWindowSize(ImVec2(display.x, toolbar_height));
-	ImGui::Begin("Toolbar", nullptr, fixed | ImGuiWindowFlags_NoTitleBar);
+	ImGui::Begin("Toolbar", nullptr, fixed | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoTitleBar);
     // よく使う操作だけを常設し、保存形式・配置補助・表示設定は用途別メニューへ収納する。
-    begin_editor_disabled(walk_test_);
+    ImGui::BeginDisabled(walk_test_);
     if (editor_ui::Button(u8"ファイル")) ImGui::OpenPopup("FileOperations");
     if (ImGui::BeginPopup("FileOperations"))
     {
@@ -1443,14 +1669,21 @@ void native_preview12::render()
         ImGui::Separator();
         if (editor_ui::MenuItem(u8"モデルを追加")) browse_model();
         if (editor_ui::MenuItem(u8"Prefabを開く")) browse_prefab(false);
-        if (editor_ui::MenuItem(u8"選択物をPrefabとして保存", nullptr, false, scene_.renderer(selected_entity_)!=nullptr)) browse_prefab(true);
+        if (editor_ui::MenuItem(u8"選択物をPrefabとして保存", nullptr, false, (scene_.renderer(selected_entity_) || scene_.get<combat_vfx_emitter_component>(selected_entity_) || scene_.get<canvas_widget_component>(selected_entity_)))) browse_prefab(true);
         ImGui::EndPopup();
+    }
+    ImGui::SameLine();
+    if (!walk_test_ && ImGui::Button(u8"2D UIを作成")) {
+        push_undo();
+        selected_entity_ = scene_.create_entity("UI");
+        scene_.add_transform(selected_entity_);
+        scene_.add<canvas_widget_component>(selected_entity_);
     }
     ImGui::SameLine();
     if (editor_ui::Button(u8"編集")) ImGui::OpenPopup("EditOperations");
     if (ImGui::BeginPopup("EditOperations"))
     {
-        if (editor_ui::MenuItem(u8"選択物を複製", "Ctrl+D",false,scene_.renderer(selected_entity_)!=nullptr))
+        if (editor_ui::MenuItem(u8"選択物を複製", "Ctrl+D",false,(scene_.renderer(selected_entity_) || scene_.get<combat_vfx_emitter_component>(selected_entity_) || scene_.get<canvas_widget_component>(selected_entity_))))
         {
             push_undo(); selected_entity_=scene_.duplicate(selected_entity_);
             if (auto* transform=scene_.transform(selected_entity_)) transform->position[0]+=0.5f;
@@ -1469,6 +1702,25 @@ void native_preview12::render()
     if (ImGui::BeginPopup("ViewOperations"))
     {
         editor_ui::MenuItem(u8"Gizmoを表示",nullptr,&gizmo_enabled_);
+        if(editor_ui::MenuItem(u8"Terrain 地形制作")) terrain_editor_.open=true;
+        if (editor_ui::MenuItem(u8"戦闘VFXの見本を開く")) load_scene("resources/samples/CombatVfx/CombatVfx_Gallery.jscene");
+        if (editor_ui::MenuItem(u8"戦闘VFXを追加（画像不要）")) {
+            push_undo(); selected_entity_=scene_.create_entity("Combat VFX");
+            auto& tr=scene_.add_transform(selected_entity_); tr.position[1]=1;
+            scene_.add<combat_vfx_emitter_component>(selected_entity_);
+        }
+        editor_ui::MenuItem(u8"Pause中もVFXだけプレビュー",nullptr,&vfx_preview_paused_);
+        editor_ui::MenuItem(u8"VFXシェーダーを自動反映",nullptr,&vfx_auto_reload_);
+        if (editor_ui::MenuItem(u8"VFXシェーダーを再読込み")) vfx_reload_requested_=true;
+        ImGui::TextWrapped("%s",combat_vfx_renderer_.status().c_str());
+        ImGui::TextWrapped(u8"共有編集先：Effects/ProceduralCombatVfx.hlsli");
+        ImGui::Separator();
+        ImGui::Separator();
+        editor_ui::MenuItem(u8"シェーダーを保存時に自動反映",nullptr,&shader_auto_reload_);
+        if (editor_ui::MenuItem(u8"モデル用シェーダーを再読込み")) shader_reload_requested_ = true;
+        ImGui::TextWrapped(u8"編集先：Rendering/Shaders/HotReload/Model.hlsl");
+        if (!shader_reload_status_.empty()) ImGui::TextWrapped("%s", shader_reload_status_.c_str());
+        ImGui::Separator();
         if (editor_ui::MenuItem(u8"全画面", "F11")) toggle_fullscreen();
         if (editor_ui::MenuItem(u8"1フレーム進める",nullptr,false,!play_mode_)) step_requested_=true;
         if (editor_ui::MenuItem(u8"歩行テストを開始")) start_walk_test();
@@ -1481,20 +1733,24 @@ void native_preview12::render()
     ImGui::SameLine(); if (editor_ui::Button(u8"移動 W")) gizmo_operation_=0;
     ImGui::SameLine(); if (editor_ui::Button(u8"回転 E")) gizmo_operation_=1;
     ImGui::SameLine(); if (editor_ui::Button(u8"拡縮 R")) gizmo_operation_=2;
-    end_editor_disabled();
+    ImGui::EndDisabled();
     bool player_in_scene=false;
     scene_.for_each<playtest_controller_component>([&](scene_entity,const auto&) { player_in_scene=true; });
     ImGui::SameLine();
     if (editor_ui::Button(walk_test_ ? (player_paused_ ? "Resume" : "Pause") : (player_in_scene ? "Play" : (play_mode_ ? "Pause" : "Play")))) toggle_play();
+    ImGui::SameLine(); if(ImGui::Button("Scene View")) ImGui::SetWindowFocus("Scene View");
+    ImGui::SameLine(); if(ImGui::Button("Game View")) ImGui::SetWindowFocus("Game View");
+    ImGui::SameLine(); if(ImGui::Button(u8"2画面")){editor_docking::two_views()=true;editor_docking::reset_requested()=true;}
+    ImGui::SameLine(); if(ImGui::Button(u8"配置を戻す")){editor_docking::two_views()=false;editor_docking::reset_requested()=true;}
     ImGui::SameLine(); ImGui::TextDisabled("FPS %.0f", ImGui::GetIO().Framerate);
-    if (model_resources_.loading()) { ImGui::SameLine(); ImGui::TextDisabled(u8"読込み中..."); }
+    if (terrain_build_.valid()) { ImGui::SameLine(); ImGui::TextDisabled(u8"地形を作成中…"); }
+    else if (model_resources_.loading()) { ImGui::SameLine(); ImGui::TextDisabled(u8"読込み中..."); }
     ImGui::End();
 
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(4, 4));
-	ImGui::SetNextWindowPos(ImVec2(0, toolbar_height));
-	ImGui::SetNextWindowSize(ImVec2(view_width, view_height));
-	ImGui::Begin("Scene", nullptr, fixed | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-	begin_editor_disabled(walk_test_);
+
+	const bool scene_visible=ImGui::Begin("Scene View", nullptr, fixed | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+	ImGui::BeginDisabled(walk_test_);
 	auto& scene_tools=map_editor_system_.settings();
 	editor_ui::Checkbox("Snap",&scene_tools.snap_to_grid);
 	// 項目の直後で右クリックを受ける。GizmoやImageを描いた後では対象が変わってしまう。
@@ -1511,22 +1767,46 @@ void native_preview12::render()
 	ImGui::SameLine(); ImGui::SetNextItemWidth(80);
 	ImGui::DragFloat("Grid (m)",&scene_tools.grid_size,0.01f,0.01f,100.0f,"%.2f"); editor_ui::help("Grid (m)");
 	ImGui::SameLine();
+    if (ImGui::Checkbox(u8"コライダー", &scene_tools.debug_lines) && scene_tools.debug_lines)
+        collision_display_mode_ = 0;
+    ImGui::SameLine();
 	if (editor_ui::Button("Scene View")) ImGui::OpenPopup("SceneDisplaySettings");
 	if (ImGui::BeginPopup("SceneDisplaySettings"))
 	{
 		editor_ui::MenuItem("Debug Lines",nullptr,&scene_tools.debug_lines);
+        ImGui::Separator();
+        if (ImGui::MenuItem("コリジョン（物理Collider）",nullptr,collision_display_mode_==0)) collision_display_mode_=0;
+        if (ImGui::MenuItem("格闘判定（攻撃：赤 / やられ：緑）",nullptr,collision_display_mode_==1)) collision_display_mode_=1;
+        if (ImGui::MenuItem("両方を表示",nullptr,collision_display_mode_==2)) collision_display_mode_=2;
+
 		ImGui::EndPopup();
 	}
+    ImGui::SameLine();
+    if (ImGui::Button(u8"地形を編集")) terrain_editor_.open=true;
+    ImGui::SameLine();
+    if (ImGui::Button(u8"太陽と天気")) selected_entity_=light_entity_;
 	map_editor_system_.sanitize();
-	end_editor_disabled();
+	ImGui::EndDisabled();
 	const ImVec2 available = ImGui::GetContentRegionAvail();
 	const float texture_aspect = static_cast<float>(scene_target_.width()) / scene_target_.height();
-	ImVec2 image_size = available;
-	if (image_size.x / (std::max)(image_size.y, 1.0f) > texture_aspect) image_size.x = image_size.y * texture_aspect;
-	else image_size.y = image_size.x / texture_aspect;
-	const ImVec2 image_min = ImGui::GetCursorScreenPos();
-	ImGui::Image(reinterpret_cast<ImTextureID>(scene_display_target_.srv().ptr), image_size);
-	scene_hovered_ = ImGui::IsItemHovered();
+	ImVec2 image_size((std::max)(1.f,available.x),(std::max)(1.f,available.y));
+    const ImVec2 image_fraction = editor_canvas::cover_fraction(image_size, texture_aspect);
+    const ImVec2 image_min = ImGui::GetCursorScreenPos();
+    ImGui::Image(reinterpret_cast<ImTextureID>(scene_display_target_.srv().ptr), image_size,
+        ImVec2((1-image_fraction.x)*.5f,(1-image_fraction.y)*.5f),
+        ImVec2((1+image_fraction.x)*.5f,(1+image_fraction.y)*.5f));
+	scene_hovered_ = scene_visible && ImGui::IsItemHovered();
+    // UVを中央で切り取った量に合わせて GizmoとマウスRayの投影範囲を狭める
+    projection._11 /= image_fraction.x;
+    projection._22 /= image_fraction.y;
+    auto* scene_draw = ImGui::GetWindowDrawList();
+    const auto ui_hit = scene_visible ? editor_canvas::draw(scene_, scene_draw,
+        {image_min, image_size}, scene_hovered_, true, selected_entity_) : null_scene_entity;
+    static editor_canvas::move_tool ui_move;
+    if (!walk_test_ && scene_visible && !ImGui::GetDragDropPayload())
+        ui_move.update(scene_, ui_hit, image_size, [&] { push_undo(); });
+    if (!walk_test_ && ui_hit != null_scene_entity && ImGui::IsMouseClicked(0))
+        selected_entity_ = ui_hit;
 	// ドロップもクリック配置も、表示中のImageの矩形から同じRayを作る。
 	auto position_at_mouse=[&](bool on_collider,float position[3])
 	{
@@ -1582,18 +1862,23 @@ void native_preview12::render()
 		const char* message=model_resources_.find(model_preview_.asset) ? u8"配置プレビュー：離して確定 / Escで取消" : u8"プレビュー用モデルを読込み中...";
 		ImGui::GetWindowDrawList()->AddText(ImVec2(mouse.x+16,mouse.y+16),IM_COL32(110,230,255,255),message);
 	}
-	if (!model_dropped && gizmo_enabled_ && scene_.transform(selected_entity_) && scene_.renderer(selected_entity_))
+	if (scene_visible && ui_hit == null_scene_entity && !model_dropped && gizmo_enabled_ && scene_.transform(selected_entity_) && (scene_.renderer(selected_entity_) || scene_.get<combat_vfx_emitter_component>(selected_entity_)))
 	{
 		const ImGuizmo::OPERATION operation = gizmo_operation_ == 1 ? ImGuizmo::ROTATE :
 			gizmo_operation_ == 2 ? ImGuizmo::SCALE : ImGuizmo::TRANSLATE;
-		ImGuizmo::SetOrthographic(false);
+		// Imageを操作面にするため Gizmoの開始をScene内に限定する
+        ImGuizmo::Enable(scene_hovered_ || ImGuizmo::IsUsing());
+        ImGuizmo::SetOrthographic(false);
 		ImGuizmo::SetDrawlist(ImGui::GetWindowDrawList());
 		ImGuizmo::SetRect(image_min.x, image_min.y, image_size.x, image_size.y);
 		const float translation_snap = scene_tools.grid_size;
 		float snap[3]{ translation_snap, translation_snap, translation_snap };
 		if (operation == ImGuizmo::ROTATE) snap[0] = snap[1] = snap[2] = scene_tools.rotation_step;
 		else if (operation == ImGuizmo::SCALE) snap[0] = snap[1] = snap[2] = scene_tools.scale_step;
-		editor_snapshot gizmo_before = capture_snapshot();
+		// PERF_EDITOR_UNDO Gizmoをつかむフレームだけ操作前のSceneを保存する
+        std::optional<editor_snapshot> gizmo_before;
+        if (!gizmo_was_using_ && scene_hovered_ && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+            gizmo_before.emplace(capture_snapshot());
 		// 全物体でScene上部の設定を使う。CtrlはSnapがOFFの間も一時的に有効にする。
 		const bool use_snap = map_editor_system_.snapping(ImGui::GetIO().KeyCtrl);
 		if (ImGuizmo::Manipulate(&view._11, &projection._11, operation,
@@ -1605,15 +1890,39 @@ void native_preview12::render()
 			selected.scale = (selected.scale3[0] + selected.scale3[1] + selected.scale3[2]) / 3.0f;
 		}
 		const bool gizmo_using = ImGuizmo::IsUsing();
-		if (gizmo_using && !gizmo_was_using_) push_undo(std::move(gizmo_before));
+		if (gizmo_using && !gizmo_was_using_ && gizmo_before) push_undo(std::move(*gizmo_before));
 		gizmo_was_using_ = gizmo_using;
 	}
 	else gizmo_was_using_ = false;
-	if (!walk_test_ && scene_tools.debug_lines)
+	size_t mesh_lines_budget = 5400;
+    if (scene_visible && !walk_test_ && scene_tools.debug_lines && collision_display_mode_!=1)
     scene_.for_each<transform_component,collider_component>([&](scene_entity entity,transform_component& transform_value,collider_component& collider_value)
     {
         if (!collider_value.enabled) return;
         const auto* collider=&collider_value;
+        if (collider->shape == collider_shape::mesh) {
+            const auto* renderer = scene_.renderer(entity);
+            const auto model = renderer ? model_resources_.find(renderer->asset_path) : nullptr;
+            if (!model || mesh_lines_budget < 3) return;
+            const auto& faces = model->collision_mesh().faces;
+            const size_t step = (std::max)(size_t(1), (faces.size()+599)/600);
+            const auto mesh_transform = make_world(transform_value);
+            const auto mesh_world = XMLoadFloat4x4(&mesh_transform);
+            auto* draw = ImGui::GetWindowDrawList();
+            draw->PushClipRect(image_min, ImVec2(image_min.x+image_size.x,image_min.y+image_size.y), true);
+            engine_debug::world_overlay overlay{draw,XMLoadFloat4x4(&view)*XMLoadFloat4x4(&projection),image_min,image_size};
+            const auto color = entity == selected_entity_ ? IM_COL32(245,222,80,255) :
+                (collider->trigger ? IM_COL32(255,190,70,180) : IM_COL32(110,240,172,190));
+            // COLLIDER_DEBUG 表示線だけを間引き 物理側では元の三角形を使う
+            for (size_t i=0; i<faces.size() && mesh_lines_budget>=3; i+=step) {
+                XMFLOAT3 vertices[3];
+                for (int j=0; j<3; ++j) XMStoreFloat3(&vertices[j], XMVector3TransformCoord(XMLoadFloat3(&faces[i][j]),mesh_world));
+                for (int j=0; j<3; ++j) overlay.line(vertices[j],vertices[(j+1)%3],color,1.f);
+                mesh_lines_budget -= 3;
+            }
+            draw->PopClipRect();
+            return;
+        }
 		if (const auto* transform = &transform_value)
 		{
 			// Debug表示は実際のPhysics判定と同じAxis Aligned境界を描く。
@@ -1642,46 +1951,65 @@ void native_preview12::render()
 					transform->position[1] + collider->center[1] * scale_y,
 					transform->position[2] + collider->center[2] * scale_z));
 			// 面を塗ると大きい床の選択時にステージが隠れるため、12本の辺だけを重ねる。
-			XMFLOAT3 corners[8]{};
-			const XMMATRIX clip=XMLoadFloat4x4(&collider_world)*XMLoadFloat4x4(&view)*XMLoadFloat4x4(&projection);
-			for (int i=0;i<8;++i) XMStoreFloat3(&corners[i],XMVector3TransformCoord(
-				XMVectorSet((i&1)?0.5f:-0.5f,(i&2)?0.5f:-0.5f,(i&4)?0.5f:-0.5f,1),clip));
-			auto* draw=ImGui::GetWindowDrawList();
-			draw->PushClipRect(image_min,ImVec2(image_min.x+image_size.x,image_min.y+image_size.y),true);
-			for (int i=0;i<8;++i) for (int bit=1;bit<=4;bit*=2) if (!(i&bit))
-			{
-				const auto& a=corners[i]; const auto& b=corners[i|bit];
-				if (a.z<=0 || a.z>=1 || b.z<=0 || b.z>=1) continue;
-				draw->AddLine(ImVec2(image_min.x+(a.x+1)*0.5f*image_size.x,image_min.y+(1-a.y)*0.5f*image_size.y),
-					ImVec2(image_min.x+(b.x+1)*0.5f*image_size.x,image_min.y+(1-b.y)*0.5f*image_size.y),entity==selected_entity_ ? IM_COL32(100,235,130,240) : (collider->trigger ? IM_COL32(255,190,70,180) : IM_COL32(90,180,255,150)));
-			}
+            auto* draw=ImGui::GetWindowDrawList();
+            draw->PushClipRect(image_min,ImVec2(image_min.x+image_size.x,image_min.y+image_size.y),true);
+            engine_debug::world_overlay overlay{draw,XMLoadFloat4x4(&view)*XMLoadFloat4x4(&projection),image_min,image_size};
+            overlay.box(XMLoadFloat4x4(&collider_world),entity==selected_entity_ ? IM_COL32(100,235,130,240) :
+                (collider->trigger ? IM_COL32(255,190,70,180) : IM_COL32(90,180,255,150)));
 			draw->PopClipRect();
 		}
     });
-	if (!walk_test_ && map_editor_system_.settings().enabled && scene_hovered_ &&
+    contact_debug_frame_.enabled=scene_visible && scene_tools.debug_lines && collision_display_mode_!=0;
+    if (contact_debug_frame_.enabled)
+    {
+        auto* draw=ImGui::GetWindowDrawList();
+        draw->PushClipRect(image_min,ImVec2(image_min.x+image_size.x,image_min.y+image_size.y),true);
+        engine_debug::world_overlay overlay{draw,XMLoadFloat4x4(&view)*XMLoadFloat4x4(&projection),image_min,image_size};
+        contact_debug_frame_.draw(overlay);
+        if (!contact_debug_frame_.count) draw->AddText(ImVec2(image_min.x+8,image_min.y+8),IM_COL32(200,230,220,240),
+            "格闘判定の提供なし：接触Systemから実判定データを渡してください");
+        draw->PopClipRect();
+    }
+	if (!walk_test_ && ui_hit == null_scene_entity && map_editor_system_.settings().enabled && scene_hovered_ &&
         ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGuizmo::IsOver() && !ImGuizmo::IsUsing())
         place_asset_at_mouse(selected_asset_path_,scene_tools.place_on_collider);
     // マップ部品が多い場合もHierarchyを探し回らず、Sceneで見えているColliderをクリックして選べる。
-	if (!walk_test_ && !model_dropped && !map_editor_system_.settings().enabled && scene_hovered_ &&
+	if (!walk_test_ && ui_hit == null_scene_entity && !model_dropped && !map_editor_system_.settings().enabled && scene_hovered_ &&
 		ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGuizmo::IsOver() && !ImGuizmo::IsUsing())
 	{
-		map_editor_ray ray{}; physics_raycast_hit hit{};
-		if (map_editor_system_.make_ray(ImGui::GetIO().MousePos.x,ImGui::GetIO().MousePos.y,
-			image_min.x,image_min.y,image_size.x,image_size.y,view,projection,ray) &&
-			physics_system_.raycast(scene_,ray.origin,ray.direction,1000.0f,0xffffffffu,hit)) selected_entity_=hit.entity;
+        map_editor_ray ray{};
+        if(map_editor_system_.make_ray(ImGui::GetIO().MousePos.x,ImGui::GetIO().MousePos.y,
+            image_min.x,image_min.y,image_size.x,image_size.y,view,projection,ray)) {
+            float nearest=1000.f;scene_entity picked=null_scene_entity;
+            scene_.for_each<transform_component,model_renderer_component>([&](scene_entity id,transform_component& tr,model_renderer_component& mr){
+                if(auto model=model_resources_.find(mr.asset_path)) {
+                    XMFLOAT3 low,high;const auto* pose=animation_system_.pose(id);
+                    if(model->selection_bounds.evaluate(pose ? *pose : model->nodes(),model->skins(),low,high) &&
+                        editor_picking::bounds(ray.origin,ray.direction,tr,low,high,nearest))picked=id;
+                }
+            });
+            if(picked!=null_scene_entity)selected_entity_=picked;
+        }
 	}
 	ImGui::End();
 
-	ImGui::SetNextWindowPos(ImVec2(0, toolbar_height + view_height));
-	ImGui::SetNextWindowSize(ImVec2(view_width, view_height));
-	ImGui::Begin("Game", nullptr, fixed | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+	{
+
+	const bool game_visible=ImGui::Begin("Game View", nullptr, fixed | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 	const ImVec2 game_available = ImGui::GetContentRegionAvail();
-	ImVec2 game_size = game_available;
-	if (game_size.x / (std::max)(game_size.y, 1.0f) > texture_aspect) game_size.x = game_size.y * texture_aspect;
-	else game_size.y = game_size.x / texture_aspect;
-	const ImVec2 game_min=ImGui::GetCursorScreenPos();
-	ImGui::Image(reinterpret_cast<ImTextureID>(game_target_.srv().ptr), game_size);
-	if (walk_test_)
+	ImVec2 game_size((std::max)(1.f,game_available.x),(std::max)(1.f,game_available.y));
+    const ImVec2 game_fraction = editor_canvas::cover_fraction(game_size, texture_aspect);
+    const ImVec2 game_min = ImGui::GetCursorScreenPos();
+    ImGui::Image(reinterpret_cast<ImTextureID>(game_target_.srv().ptr), game_size,
+        ImVec2((1-game_fraction.x)*.5f,(1-game_fraction.y)*.5f),
+        ImVec2((1+game_fraction.x)*.5f,(1+game_fraction.y)*.5f));
+    editor_canvas::reset_input(scene_);
+    if (game_visible) {
+        const auto hit = editor_canvas::draw(scene_, ImGui::GetWindowDrawList(),
+            {game_min, game_size}, ImGui::IsItemHovered() && !player_paused_, false);
+        editor_canvas::press(scene_, hit);
+    }
+	if (walk_test_ && game_visible)
 	{
 		const char* message=u8"WASD/矢印: 移動  マウス: 視点  Shift: ダッシュ  Space: ジャンプ  R: 復帰  Esc: ポーズ";
 		scene_.for_each<playtest_controller_component>([&](scene_entity,const playtest_controller_component& test)
@@ -1696,6 +2024,7 @@ void native_preview12::render()
         }
 	}
 	ImGui::End();
+    }
 	ImGui::PopStyleVar();
 
 	if (walk_test_ && player_paused_) ImGui::OpenPopup("Pause Menu");
@@ -1712,28 +2041,50 @@ void native_preview12::render()
 		}
 		ImGui::EndPopup();
 	}
-	ImGui::SetNextWindowPos(ImVec2(view_width, toolbar_height));
-	ImGui::SetNextWindowSize(ImVec2(side_width, view_height));
-	ImGui::Begin("Hierarchy / Project", nullptr, fixed);
-	begin_editor_disabled(walk_test_);
-	if (ImGui::BeginTabBar("SceneBrowserTabs"))
+
+	ImGui::Begin("Hierarchy", nullptr, fixed);
+	ImGui::BeginDisabled(walk_test_);
+    static ImGuiTextFilter hierarchy_search;
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::InputTextWithHint("##HierarchySearch", u8"オブジェクト名・IDで検索",
+        hierarchy_search.InputBuf, sizeof(hierarchy_search.InputBuf))) hierarchy_search.Build();
+    if (hierarchy_search.IsActive()) {
+        if (ImGui::SmallButton(u8"検索をクリア")) hierarchy_search.Clear();
+        ImGui::SameLine();
+        ImGui::TextDisabled(u8"絞り込み中");
+    }
+    ImGui::Separator();
+    size_t visible_rows = 0;
+	if (true)
 	{
-		if (ImGui::BeginTabItem("Hierarchy"))
+		if (true)
 		{
-			for (const scene_entity entity : scene_.entities())
+			editor_canvas::reorder reorder;
+            for (const scene_entity entity : editor_canvas::ordered(scene_))
 			{
 				// 同じ表示名でも別Entity。名前をImGuiの識別子にすると行が衝突するため、IDを分ける。
 				ImGui::PushID(static_cast<int>(entity));
 				const name_component* name = scene_.name(entity);
 				const std::string row=(name ? name->value : "Entity")+"  ["+std::to_string(entity)+"]";
-				if (ImGui::Selectable(row.c_str(), selected_entity_ == entity))
+				if (!hierarchy_search.PassFilter(row.c_str())) {
+                    ImGui::PopID();
+                    continue;
+                }
+                ++visible_rows;
+                if (ImGui::Selectable(row.c_str(), selected_entity_ == entity))
 					selected_entity_ = entity;
+                if (!walk_test_ && !hierarchy_search.IsActive()) reorder.row(entity);
 				editor_ui::explain(u8"クリックで選択し、Inspectorで設定を調整します。Fでモデルへカメラを寄せ、Ctrl+Dで複製、Ctrl+Zで編集を取り消せます。");
 				ImGui::PopID();
 			}
-			ImGui::EndTabItem();
+
+            if (!visible_rows) ImGui::TextDisabled(u8"該当するオブジェクトがありません");
+            reorder.apply(scene_, [&] { push_undo(); });
 		}
-		if (ImGui::BeginTabItem("Project"))
+		ImGui::EndDisabled(); ImGui::End();
+
+        ImGui::Begin("Project",nullptr,fixed); ImGui::BeginDisabled(walk_test_);
+        if (true)
 		{
 			std::filesystem::path directory(asset_browser_directory_);
 			std::error_code asset_error;
@@ -1745,28 +2096,25 @@ void native_preview12::render()
 			}
 			ImGui::SameLine();
 			ImGui::TextWrapped("%s", directory.filename().string().c_str());
-			// 見本への入口を固定し、初参加の人がフォルダー構成を知らなくても辿れるようにする。
+            // PROJECT_SCENES チームで編集するSceneと見本の入口をProjectに置く
+            if (ImGui::Button(u8"シーン"))
+            {
+                asset_browser_directory_ = "resources/scenes";
+                asset_navigation_time_ = ImGui::GetTime();
+            }
+            ImGui::SameLine();
 			if (editor_ui::Button("Samples"))
 			{
 				asset_browser_directory_ = "resources/samples";
 				asset_navigation_time_ = ImGui::GetTime();
 			}
 			ImGui::Separator();
-			std::vector<std::filesystem::path> entries;
-			for (std::filesystem::directory_iterator iterator(directory, asset_error), end;
-				!asset_error && iterator != end; iterator.increment(asset_error))
-			{
-				std::string extension = iterator->path().extension().string();
-				std::transform(extension.begin(), extension.end(), extension.begin(), ::tolower);
-				if (iterator->is_directory(asset_error) || extension == ".gltf" || extension == ".glb" || extension == ".jprefab" || extension == ".jscene")
-					entries.push_back(iterator->path());
-			}
-			std::sort(entries.begin(), entries.end(), [](const auto& left, const auto& right)
-			{
-				const bool left_directory = std::filesystem::is_directory(left);
-				const bool right_directory = std::filesystem::is_directory(right);
-				return left_directory != right_directory ? left_directory : left.filename() < right.filename();
-			});
+            if (ImGui::Button(u8"更新")) asset_browser_.refresh();
+            std::set<std::string> extensions{".gltf",".glb",".jprefab",".jscene"};
+            // PROJECT_SCENES 他のJSONは設定ファイルなので通常のシーンフォルダーだけに表示する
+            if(std::find(directory.begin(),directory.end(),std::filesystem::path("scenes"))!=directory.end())
+                extensions.insert(".json");
+            const auto& entries=asset_browser_.list(directory,std::move(extensions));
 			std::string requested_directory;
 			std::string requested_model;
 			std::string requested_prefab;
@@ -1775,14 +2123,18 @@ void native_preview12::render()
 			{
 				const auto& path = entries[index];
 				const bool is_directory = std::filesystem::is_directory(path, asset_error);
+				std::string drag_extension=path.extension().string();
+				std::transform(drag_extension.begin(),drag_extension.end(),drag_extension.begin(),
+					[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                const bool is_scene=drag_extension==".jscene" || drag_extension==".json";
 				ImGui::PushID(static_cast<int>(index));
 				const ImVec2 tile_min = ImGui::GetCursorScreenPos();
 				const float tile_width = (std::max)(96.0f, ImGui::GetContentRegionAvail().x);
 				ImGui::InvisibleButton("Asset", ImVec2(tile_width, 42.0f));
 				const bool hovered = ImGui::IsItemHovered();
 				editor_ui::explain(is_directory ? u8"ダブルクリックでフォルダーを開きます。" :
-					path.extension()==".jscene" ? u8"ダブルクリックでこのマップを開きます。現在のシーンを置き換えるため、必要な編集は先に保存してください。" :
-					path.extension()==".jprefab" ? u8"クリックで配置素材として選択。ダブルクリックで部品をシーンへ追加します。配置ツールをONにするとScene上へ配置できます。" :
+					is_scene ? u8"ダブルクリックでこのマップを開きます。現在のシーンを置き換えるため、必要な編集は先に保存してください。" :
+					drag_extension==".jprefab" ? u8"クリックで配置素材として選択。ダブルクリックで部品をシーンへ追加します。配置ツールをONにするとScene上へ配置できます。" :
 					u8"クリックで配置素材として選択。ダブルクリックでモデルをシーンへ追加します。初回の読込みは非同期で進みます。");
 				const bool selected = selected_asset_path_ == path.string();
 				ImDrawList* draw = ImGui::GetWindowDrawList();
@@ -1803,13 +2155,10 @@ void native_preview12::render()
 				if (hovered && ImGui::IsMouseDoubleClicked(0) && ImGui::GetTime() - asset_navigation_time_ > 0.35)
 				{
 					if (is_directory) requested_directory = path.string();
-					else if (path.extension() == ".jprefab") requested_prefab = path.string();
-					else if (path.extension() == ".jscene") requested_scene = path.string();
+					else if (drag_extension == ".jprefab") requested_prefab = path.string();
+					else if (is_scene) requested_scene = path.string();
 					else requested_model = path.string();
 				}
-				std::string drag_extension=path.extension().string();
-				std::transform(drag_extension.begin(),drag_extension.end(),drag_extension.begin(),
-					[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 				if (!is_directory && (drag_extension==".glb" || drag_extension==".gltf") && ImGui::BeginDragDropSource())
 				{
 					// ImGuiがパスをコピーする。ローカル変数へのポインターを次フレームへ保持しない。
@@ -1836,16 +2185,14 @@ void native_preview12::render()
 			// マップ見本もProjectから開ける。読込み中などで開けなければ失敗を表示する。
 			if (!requested_scene.empty() && !load_scene(requested_scene))
 				editor_error_ = u8"シーンを開けません。素材の読込み完了を待って、もう一度開いてください。";
-			ImGui::EndTabItem();
+
 		}
-		ImGui::EndTabBar();
+
 	}
-	end_editor_disabled();
+	ImGui::EndDisabled();
 	ImGui::End();
 	if (!ImGui::GetDragDropPayload()) { preview_requested_asset_.clear(); drag_cancelled_=false; }
 
-	ImGui::SetNextWindowPos(ImVec2(view_width, toolbar_height + view_height));
-	ImGui::SetNextWindowSize(ImVec2(side_width, view_height));
 	ImGui::Begin("Inspector", nullptr, fixed);
 	// Triggerは押し戻さないため、接触を数値でも確認できるようにする。
 	// ゲームの演出やクリア判定はここでは行わず、ゲームSystemでevents()を読む。
@@ -1864,7 +2211,7 @@ void native_preview12::render()
 				first ? first->value.c_str() : "Entity", second ? second->value.c_str() : "Entity");
 		}
 	}
-	begin_editor_disabled(walk_test_);
+	ImGui::BeginDisabled(walk_test_);
 	const editor_snapshot inspector_before = capture_snapshot();
 	// 【Component追加時のInspector入口】選択Entityからscene_.get<新Component>()を取得し、
 	// 値を編集する各Widgetの直後でrecord_component_edit()を呼ぶとUndo履歴へ参加できる。
@@ -1878,7 +2225,11 @@ void native_preview12::render()
 			inspector_history_recorded = true;
 		}
 	};
-	if (editor_ui::CollapsingHeader("Map Tools", ImGuiTreeNodeFlags_DefaultOpen))
+	if (const auto* name = scene_.name(selected_entity_)) ImGui::Text("Entity %u: %s", selected_entity_, name->value.c_str());
+    draw_script_inspector(scene_,selected_entity_,[&]{
+        if(!inspector_history_recorded){push_undo(inspector_before);inspector_history_recorded=true;}
+    });
+	if (editor_ui::CollapsingHeader("Map Tools"))
 	{
 		auto& map_settings = map_editor_system_.settings();
 		editor_ui::Checkbox("Placement Mode", &map_settings.enabled);
@@ -1902,7 +2253,6 @@ void native_preview12::render()
 		ImGui::TextDisabled(u8"素材を選び、配置をONにしてSceneをクリック。Escで終了。");
 		ImGui::Separator();
 	}
-	if (const auto* name = scene_.name(selected_entity_)) ImGui::Text("Entity %u: %s", selected_entity_, name->value.c_str());
 	if (scene_.valid(selected_entity_) && !scene_.gameplay_tag(selected_entity_))
 	{
 		if (editor_ui::Button("Add Gameplay Tag Component"))
@@ -1921,6 +2271,7 @@ void native_preview12::render()
 		record_component_edit();
 		ImGui::TextDisabled(u8"入力例: Player / Enemy / Checkpoint / Goal / Hazard");
 	}
+    editor_canvas::inspector(scene_, selected_entity_, [&] { push_undo(); });
 	if (auto* selected_transform = scene_.transform(selected_entity_))
 	{
 		ImGui::Separator(); editor_ui::TextUnformatted("Transform Component");
@@ -1932,6 +2283,35 @@ void native_preview12::render()
 			selected_transform->scale = (selected_transform->scale3[0] + selected_transform->scale3[1] + selected_transform->scale3[2]) / 3.0f;
 		record_component_edit();
 	}
+    if (scene_.transform(selected_entity_) && !scene_.get<combat_vfx_emitter_component>(selected_entity_)) {
+        if (editor_ui::Button(u8"戦闘VFXを追加")) {
+            push_undo(inspector_before); inspector_history_recorded=true;
+            scene_.add<combat_vfx_emitter_component>(selected_entity_);
+        }
+    }
+    if (auto* e=scene_.get<combat_vfx_emitter_component>(selected_entity_)) {
+        ImGui::Separator(); ImGui::TextUnformatted(u8"戦闘VFX（素材不要）");
+        ImGui::TextWrapped(u8"小さな板に炎・火花・輪を計算で描きます。位置はTransformで調整します。");
+        ImGui::Checkbox(u8"表示##vfx",&e->enabled); record_component_edit();
+        const char* kinds[]={u8"0 着弾",u8"1 上昇炎",u8"2 青い着弾",u8"3 溜め",u8"4 風圧",u8"5 通常打撃",u8"6 必殺打撃",u8"7 相殺",u8"8 強い溜め",u8"9 ガードの弧",u8"10 ラッシュ",u8"11 パリィ",u8"12 OD",u8"13 赤紫炎",u8"14 紫電",u8"15 紫核",u8"16 接近残光",u8"17 とどめ",u8"18 波動の核と尾"};
+        ImGui::Combo(u8"種類##vfx",&e->kind,kinds,19); record_component_edit();
+        ImGui::ColorEdit3(u8"発光色##vfx",e->tint); record_component_edit();
+        ImGui::DragFloat2(u8"幅・高さ（m）##vfx",e->size,0.01f,0.01f,20); record_component_edit();
+        ImGui::DragFloat(u8"発光強度##vfx",&e->intensity,0.02f,0,8); record_component_edit();
+        ImGui::DragFloat(u8"寿命（秒）##vfx",&e->lifetime,0.01f,0.02f,60); record_component_edit();
+        ImGui::DragFloat(u8"再生倍率##vfx",&e->speed,0.01f,0,8); record_component_edit();
+        ImGui::DragFloat(u8"面内の角度##vfx",&e->rotation_degrees,1,-360,360); record_component_edit();
+        ImGui::DragInt(u8"模様の固定番号##vfx",&e->seed,1,0,65535); record_component_edit();
+        ImGui::Checkbox(u8"カメラを向く##vfx",&e->billboard); record_component_edit();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip(u8"OFFならTransformのXYZ回転で板の向きを決めます。床に寝かせる輪にも使えます。");
+        ImGui::Checkbox(u8"繰り返す##vfx",&e->loop); record_component_edit();
+        if (ImGui::Button(u8"先頭から再生##vfx")) { push_undo(inspector_before); e->age=0; e->playing=true; }
+        ImGui::SameLine(); ImGui::Checkbox(u8"再生##vfx",&e->playing); record_component_edit();
+        if (ImGui::SliderFloat(u8"時刻（確認用）##vfx",&e->age,0,e->lifetime,"%.3f s")) e->playing=false;
+        record_component_edit();
+        ImGui::TextWrapped(u8"Pause中は停止。「表示・詳細」でVFXだけのプレビューも選べます。保存すると再生時刻は先頭に戻ります。");
+        combat_vfx_system::sanitize(*e);
+    }
 	if (auto* model_component = scene_.renderer(selected_entity_))
 	{
 		ImGui::Separator(); editor_ui::TextUnformatted("Model Renderer Component");
@@ -2027,16 +2407,19 @@ void native_preview12::render()
 	{
 		ImGui::Separator(); editor_ui::TextUnformatted("Collider Component");
 		editor_ui::Checkbox("Collider Enabled", &collider->enabled); record_component_edit();
-		const char* shapes[]{ u8"箱", u8"球", u8"カプセル (近似)" };
+		const char* shapes[]{ u8"箱", u8"球", u8"カプセル (近似)", u8"メッシュ (静止物)" };
 		int shape = static_cast<int>(collider->shape);
-		if (editor_ui::Combo("Shape", &shape, shapes, 3)) collider->shape = static_cast<collider_shape>(shape);
+		if (editor_ui::Combo("Shape", &shape, shapes, 4)) collider->shape = static_cast<collider_shape>(shape);
 		record_component_edit();
-		editor_ui::DragFloat3("Collider Center", collider->center, 0.01f); record_component_edit();
+		if (collider->shape != collider_shape::mesh) {
+            editor_ui::DragFloat3("Collider Center", collider->center, 0.01f);
+            record_component_edit();
+        }
 		if (collider->shape == collider_shape::box)
 		{
 			editor_ui::DragFloat3("Half Extents", collider->half_extents, 0.01f, 0.01f, 1000.0f); record_component_edit();
 		}
-		else
+		else if (collider->shape != collider_shape::mesh)
 		{
 			editor_ui::DragFloat("Radius", &collider->radius, 0.01f, 0.01f, 1000.0f); record_component_edit();
 			if (collider->shape == collider_shape::capsule)
@@ -2044,7 +2427,14 @@ void native_preview12::render()
 				editor_ui::DragFloat("Capsule Height", &collider->height, 0.01f, collider->radius * 2.0f, 1000.0f); record_component_edit();
 			}
 		}
-		int layer = static_cast<int>(collider->layer);
+		        if (collider->shape == collider_shape::mesh) {
+            const auto* mr = scene_.renderer(selected_entity_);
+            const auto model = mr ? model_resources_.find(mr->asset_path) : nullptr;
+            const size_t faces = model ? model->collision_mesh().faces.size() : 0;
+            if (faces) ImGui::TextWrapped(u8"静止モデルの三角形 %zu面 動く物には箱や球を使います", faces);
+            else ImGui::TextWrapped(u8"判定なし 読み込み済みの静止モデルが必要です 上限8192面");
+        }
+        int layer = static_cast<int>(collider->layer);
 		if (editor_ui::SliderInt("Collision Layer", &layer, 0, 31)) collider->layer = static_cast<std::uint32_t>(layer);
 		record_component_edit();
 		editor_ui::InputScalar("Collision Mask", ImGuiDataType_U32, &collider->collision_mask, nullptr, nullptr, "%08X", ImGuiInputTextFlags_CharsHexadecimal);
@@ -2161,25 +2551,49 @@ void native_preview12::render()
 		ImGui::Separator(); editor_ui::TextUnformatted("Directional Light Component");
 		editor_ui::Checkbox("Enabled", &selected_light->enabled);
 		record_component_edit();
-		editor_ui::DragFloat3("Direction", selected_light->direction, 0.01f, -1.0f, 1.0f);
+		ImGui::TextUnformatted(u8"太陽と天気");
+        const float* direction = selected_light->direction;
+        float azimuth = XMConvertToDegrees(std::atan2(direction[0],direction[2]));
+        float elevation = XMConvertToDegrees(std::atan2(direction[1],std::hypot(direction[0],direction[2])));
+        const auto adjust_sun = [&] {
+            const float yaw=XMConvertToRadians(azimuth), pitch=XMConvertToRadians(elevation);
+            selected_light->direction[0]=std::sin(yaw)*std::cos(pitch);
+            selected_light->direction[1]=std::sin(pitch);
+            selected_light->direction[2]=std::cos(yaw)*std::cos(pitch);
+        };
+        if (ImGui::SliderFloat(u8"太陽の方角", &azimuth, -180.f, 180.f, "%.0f°")) adjust_sun();
+        record_component_edit();
+        if (ImGui::SliderFloat(u8"太陽の高さ", &elevation, -10.f, 89.f, "%.0f°")) adjust_sun();
 		record_component_edit();
-		editor_ui::ColorEdit3("Sun Color", selected_light->color);
+		ImGui::ColorEdit3(u8"太陽の色", selected_light->color);
 		record_component_edit();
-		editor_ui::SliderFloat("Sun Intensity", &selected_light->intensity, 0.0f, 10.0f);
+		ImGui::SliderFloat(u8"日差しの強さ", &selected_light->intensity, 0.0f, 10.0f);
 		record_component_edit();
-		editor_ui::ColorEdit3("Sky Color", selected_light->sky_color);
+		ImGui::ColorEdit3(u8"空の色", selected_light->sky_color);
 		record_component_edit();
-		editor_ui::ColorEdit3("Ground Bounce Color", selected_light->ground_color);
+		ImGui::ColorEdit3(u8"地面からの反射光の色", selected_light->ground_color);
 		record_component_edit();
-		editor_ui::SliderFloat("Ambient Intensity", &selected_light->ambient_intensity, 0.0f, 3.0f);
+		ImGui::SliderFloat(u8"環境光の強さ", &selected_light->ambient_intensity, 0.0f, 3.0f);
 		record_component_edit();
-		editor_ui::Checkbox("Sun Shadows", &selected_light->shadows);
+        ImGui::SliderFloat(u8"雲の量", &selected_light->cloud_coverage, 0.f, 1.f);
+        record_component_edit();
+        ImGui::SliderFloat(u8"雨の強さ", &selected_light->rain, 0.f, 1.f);
+        record_component_edit();
+        ImGui::SliderFloat(u8"濡れる時間（秒）",&selected_light->wet_seconds,1.f,60.f,"%.1f");
+        record_component_edit();
+        ImGui::SliderFloat(u8"乾く時間（秒）",&selected_light->dry_seconds,1.f,120.f,"%.1f");
+        record_component_edit();
+        ImGui::SliderFloat(u8"水たまりの量",&selected_light->puddle_amount,0.f,1.f);
+        record_component_edit();
+        ImGui::ProgressBar(terrain_wetness_,ImVec2(0,0));
+        ImGui::SameLine(); ImGui::TextUnformatted(u8"地面の濡れ具合");
+		ImGui::Checkbox(u8"太陽の影", &selected_light->shadows);
 		record_component_edit();
-		editor_ui::SliderFloat("Shadow Strength", &selected_light->shadow_strength, 0.0f, 1.0f);
+		ImGui::SliderFloat(u8"影の濃さ", &selected_light->shadow_strength, 0.0f, 1.0f);
 		record_component_edit();
-		editor_ui::SliderFloat("Shadow Range (m)", &selected_light->shadow_distance, 4.0f, 100.0f);
+		ImGui::SliderFloat(u8"影の範囲（m）", &selected_light->shadow_distance, 4.0f, 640.0f);
 		record_component_edit();
-		editor_ui::SliderFloat("Shadow Bias", &selected_light->shadow_bias, 0.0f, 0.005f, "%.5f");
+		ImGui::SliderFloat(u8"影のちらつき補正", &selected_light->shadow_bias, 0.0f, 0.005f, "%.5f");
 		record_component_edit();
 		ImGui::TextWrapped(u8"太陽は主光源、空と地面は回り込む光です。影の範囲を狭めると近くの影が細かくなります。");
 	}
@@ -2215,12 +2629,23 @@ void native_preview12::render()
 		editor_ui::SliderFloat("IBL Intensity", &selected_settings->ibl_intensity, 0.0f, 2.0f);
 		record_component_edit();
 	}
-	end_editor_disabled();
+	ImGui::EndDisabled();
 	if (!model_resources_.last_error().empty()) ImGui::TextWrapped(u8"素材の読込みエラー: %s", model_resources_.last_error().c_str());
 	if (!editor_error_.empty()) ImGui::TextWrapped(u8"操作エラー: %s", editor_error_.c_str());
 	ImGui::End();
+    if(!walk_test_) terrain_editor_.draw();
 	ImGui::Render();
-	imgui_.render(commands);
+    imgui_.render(commands);
+#else
+    imgui_.new_frame();
+    ImGui_ImplWin32_NewFrame();
+    ImGui::NewFrame();
+    editor_canvas::reset_input(scene_);
+    const auto hit = editor_canvas::draw(scene_, ImGui::GetBackgroundDrawList(),
+        {{0,0}, ImGui::GetIO().DisplaySize}, GetForegroundWindow() == hwnd_, false);
+    editor_canvas::press(scene_, hit);
+    ImGui::Render();
+    imgui_.render(commands);
 #endif
 	renderer_.end_frame(settings.vsync);
 }
@@ -2228,13 +2653,13 @@ void native_preview12::render()
 void native_preview12::shutdown()
 {
 	if (walk_test_) stop_walk_test();
+	if (terrain_build_.valid()) terrain_build_.wait();
 	model_resources_.stop();
 	renderer_.wait_idle();
-#ifdef USE_IMGUI
+	retired_terrain_.clear();
 	imgui_.shutdown();
 	ImGui_ImplWin32_Shutdown();
 	ImGui::DestroyContext();
-#endif
 	animation_system_.clear();
 	physics_system_.clear();
 	scene_.clear();
@@ -2242,9 +2667,7 @@ void native_preview12::shutdown()
 
 LRESULT native_preview12::handle_message(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
 {
-#ifdef USE_IMGUI
 	ImGui_ImplWin32_WndProcHandler(hwnd, message, wparam, lparam);
-#endif
 	const bool fullscreen_shortcut =
 		(message == WM_KEYDOWN && wparam == VK_F11) ||
 		(message == WM_SYSKEYDOWN && wparam == VK_RETURN && (GetKeyState(VK_MENU) & 0x8000));
@@ -2315,6 +2738,8 @@ LRESULT native_preview12::handle_message(HWND hwnd, UINT message, WPARAM wparam,
 		}
 		// Popupを閉じるEscをアプリ終了へ流さない。閉じる処理はImGuiが次フレームで行う。
 		if (wparam==VK_ESCAPE && ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup)) return 0;
+        // 検索欄の空白やDeleteを再生やObject削除のショートカットに渡さない
+        if (ImGui::GetCurrentContext() && ImGui::GetIO().WantTextInput) return 0;
 #endif
 		if ((GetKeyState(VK_CONTROL) & 0x8000) && wparam == 'Z') { undo(); return 0; }
 		if ((GetKeyState(VK_CONTROL) & 0x8000) && wparam == 'Y') { redo(); return 0; }
@@ -2324,14 +2749,14 @@ LRESULT native_preview12::handle_message(HWND hwnd, UINT message, WPARAM wparam,
 			else if (current_scene_path_.empty()) browse_scene(true); else save_scene(current_scene_path_);
 			return 0;
 		}
-		if ((GetKeyState(VK_CONTROL) & 0x8000) && wparam == 'D' && scene_.renderer(selected_entity_))
+		if ((GetKeyState(VK_CONTROL) & 0x8000) && wparam == 'D' && (scene_.renderer(selected_entity_) || scene_.get<combat_vfx_emitter_component>(selected_entity_) || scene_.get<canvas_widget_component>(selected_entity_)))
 		{
 			push_undo();
 			selected_entity_ = scene_.duplicate(selected_entity_);
 			if (auto* transform = scene_.transform(selected_entity_)) transform->position[0] += 0.5f;
 			return 0;
 		}
-		if (wparam == VK_DELETE && scene_.renderer(selected_entity_))
+		if (wparam == VK_DELETE && (scene_.renderer(selected_entity_) || scene_.get<combat_vfx_emitter_component>(selected_entity_) || scene_.get<canvas_widget_component>(selected_entity_)))
 		{
 			push_undo();
 			scene_.destroy(selected_entity_);
