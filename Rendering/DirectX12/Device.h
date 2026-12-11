@@ -21,6 +21,7 @@ public:
 		D3D12_MESH_SHADER_TIER mesh_shader = D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
 	};
 
+    bool experimental_mesh_shaders() const { return experimental_mesh_shaders_; }
 	bool initialize(bool enable_debug_layer);
 	void wait_idle();
 
@@ -38,6 +39,7 @@ public:
 private:
 	Microsoft::WRL::ComPtr<IDXGIFactory6> factory_;
 	Microsoft::WRL::ComPtr<ID3D12Device> device_;
+    bool experimental_mesh_shaders_ = false;
 	command_queue graphics_queue_;
 	command_queue compute_queue_;
 	command_queue copy_queue_;

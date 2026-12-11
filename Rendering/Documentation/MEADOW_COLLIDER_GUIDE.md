@@ -11,7 +11,14 @@ TERRAIN_PAINT 山と谷の地形 で高さ場の見本を作る
 地面の色を塗る または 草丈を塗る を選んで上から見たマップをドラッグする
 地面の色を塗るでは 色と一緒に草を塗る が最初からオン
 塗る草丈に 0〜3 m の数値を入力する 茶色と0 mで中央を塗ると土の道になる
-Playで道の近くから一人称で歩く WASDで移動 Shiftでダッシュ Spaceでジャンプ Escでポーズ
+Playで道の近くから一人称で歩く WASDで移動 Shiftでダッシュ Spaceでジャンプ Escでポーズ画面を開いて編集へ戻る
+草原シーンのPlayerは身長1.94 m 目線1.80 m 道脇の岩は高さ1.20 m
+草原の幅は288 m 地面に合わせて配置物の足元を調整している
+目線はInspectorの目線の高さで調整できる
+PLAYER_SHADOW 一人称の自分の影は既定で表示しない
+モデル差し替え後にPlayerのInspectorで 一人称でプレイヤーの影を出す をオンにする
+設定はSceneとPrefabへ保存され 複製に引き継がれ InspectorのUndoで戻せる
+DebugでPlayして足元の影を確認し 保存したSceneをReleaseでも読み込む
 塗った値は地形ファイルとSceneに保存され 地形UndoとRedoで戻せる
 TerrainDocumentの高さ場はScene全体のデータで Prefabへの追加は不要
 

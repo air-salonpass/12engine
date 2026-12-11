@@ -10,6 +10,8 @@ struct playtest_controller_component
     float camera_distance = 7.0f;
     // 一人称では足元からeye_height(m)の位置で見る。モデルの拡大率とは独立した実寸。
     bool first_person = true;
+    // PLAYER_SHADOW 一人称の仮モデルは影を落とさず 正式モデルに差し替えたら有効にできる
+    bool first_person_shadow = false;
     float eye_height = 1.55f;
     float mouse_sensitivity = 0.12f;
     float field_of_view = 75.0f;

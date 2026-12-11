@@ -39,7 +39,11 @@ GPU検証はDebugで利用可能なD3D12 Debug Layerのエラーを数える
 | 保存やUndo | 編集が確定した操作 | 毎フレームのJSON保存やScene全体のコピーを避ける |
 | 描画用の変換や生成 | 更新されたデータだけを描画側で反映 | 変更がない地形やUIを毎フレーム作り直さない |
 
-Mesh Shaderは対応GPUとビルド済みの同じHLSLが揃う条件で使う
+通常起動はインデックス付き頂点描画を使う 保存済みSceneのMesh Shader設定がオンでも同じ
+PERF_MESH_SHADER 検証で使う場合は起動前に JISAKU_EXPERIMENTAL_MESH_SHADER=1 を設定する
+対応GPUとビルド済みの同じHLSLが揃うときだけ Mesh Shaderの設定が表示される
+SKINNED_DRAW_PATH 関節で変形するモデルは設定に関係なく通常のインデックス付き頂点描画を使う
+起動時のCesiumManを再生し Scene ViewとGame Viewの両方で形が崩れないことを確認する
 モデル用HLSLを書き換えてHot Reloadしたときは通常の頂点描画へ切り替わる
 Mesh Shaderでも確認する場合はx64を再ビルドする
 

@@ -360,7 +360,7 @@ bool gltf_renderer12::create_pipelines(const std::string& source, std::string& d
 		IID_PPV_ARGS(shadow_pipeline_state_.GetAddressOf())))) { initialization_error_ = 12; return false; }
 
 	// Mesh Shaderは任意機能として構築する。非対応GPUや古いドライバーでは通常PSOをそのまま使う。
-	if (device_->supported_features().mesh_shader != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED)
+	if (device_->experimental_mesh_shaders())
 	{
 		D3D12_ROOT_PARAMETER mesh_parameters[16]{};
 		for (UINT index = 0; index < 2; ++index)
@@ -627,7 +627,8 @@ void gltf_renderer12::draw_node(ID3D12GraphicsCommandList* command_list,const gl
 			if (material) constants.roughness_flags.y = static_cast<float>(flags | material->vegetation_material | (material->procedural_stone ? 64u : 0u));
 			const auto scene_address=upload(&constants,sizeof(constants));
 			if(!scene_address) return;
-			const bool use_mesh = !depth_only && prefer_mesh_shader && mesh_commands && primitive.meshlet_count > 0 &&
+			// SKINNED_DRAW_PATH 関節で変形するモデルは影と同じ通常頂点経路で描く
+			const bool use_mesh = !skinned && !depth_only && prefer_mesh_shader && mesh_commands && primitive.meshlet_count > 0 &&
 				(!material || material->alpha_mode != 2);
 			command_list->SetGraphicsRootSignature(use_mesh ? mesh_root_signature_.Get() : root_signature_.Get());
 			command_list->SetPipelineState(depth_only ? shadow_pipeline_state_.Get() : use_mesh ?

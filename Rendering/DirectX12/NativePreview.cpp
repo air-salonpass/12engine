@@ -492,7 +492,9 @@ void native_preview12::update(float elapsed_time)
 		game_target_.resize(target_width, target_height);
 	}
 	const bool awaiting_initial_terrain=terrain_editor_.document.enabled && !applied_terrain_.enabled && (terrain_editor_.apply_requested || terrain_build_.valid());
-    const float scene_delta = (awaiting_initial_terrain || (walk_test_ && player_paused_)) ? 0.0f : (play_mode_ ? elapsed_time : (step_requested_ ? 1.0f / 60.0f : 0.0f));
+    // WALK_TEST_PAUSE フォーカス外ではゲーム時間だけ止め ポーズ画面はEscから開く
+    const bool walk_suspended=walk_test_ && (player_paused_ || GetForegroundWindow()!=hwnd_);
+    const float scene_delta = (awaiting_initial_terrain || walk_suspended) ? 0.0f : (play_mode_ ? elapsed_time : (step_requested_ ? 1.0f / 60.0f : 0.0f));
 	// 新しいゲームSystemは原則この付近から呼ぶ。Pause中に動かすEditor処理にはelapsed_time、
 	// ゲーム時間に従う処理にはscene_deltaを渡して、Pause/Stepの挙動を統一すること。
 	// VFX時間はupdateで一度だけ進め、Scene/Gameの複数描画で共有する。
@@ -744,7 +746,7 @@ void native_preview12::stop_walk_test()
 
 void native_preview12::toggle_play()
 {
-	if (walk_test_) { set_player_paused(!player_paused_); return; }
+	if (walk_test_) return;
 	bool has_player=false;
 	scene_.for_each<playtest_controller_component>([&](scene_entity,const auto&) { has_player=true; });
 	// PlayerがあるSceneでは編集時間の切替だけで終わらず、その配置から操作を開始する。
@@ -921,7 +923,7 @@ bool native_preview12::save_prefab(const std::string& filename, scene_entity ent
 			{"playing", animation->playing}, {"loop", animation->loop}, {"speed", animation->speed}};
 	if (const auto* tag = scene_.gameplay_tag(entity)) root["entity"]["gameplay_tag"] = tag->value;
 	if (const auto* test=scene_.get<playtest_controller_component>(entity))
-		root["entity"]["playtest_controller"]={{"move_speed",test->move_speed},{"sprint_multiplier",test->sprint_multiplier},{"respawn_height",test->respawn_height},{"camera_distance",test->camera_distance},{"first_person",test->first_person},{"eye_height",test->eye_height},{"mouse_sensitivity",test->mouse_sensitivity},{"field_of_view",test->field_of_view}};
+		root["entity"]["playtest_controller"]={{"move_speed",test->move_speed},{"sprint_multiplier",test->sprint_multiplier},{"respawn_height",test->respawn_height},{"camera_distance",test->camera_distance},{"first_person",test->first_person},{"first_person_shadow",test->first_person_shadow},{"eye_height",test->eye_height},{"mouse_sensitivity",test->mouse_sensitivity},{"field_of_view",test->field_of_view}};
 	if (const auto* controller = scene_.animation_controller(entity))
 	{
 		root["entity"]["animation_controller"] = {
@@ -1029,6 +1031,7 @@ bool native_preview12::load_prefab(const std::string& filename)
 			test.camera_distance=source.value("camera_distance",test.camera_distance);
             test.first_person=source.value("first_person",test.first_person);
             test.eye_height=source.value("eye_height",test.eye_height);
+            test.first_person_shadow=source.value("first_person_shadow",test.first_person_shadow);
             test.mouse_sensitivity=source.value("mouse_sensitivity",test.mouse_sensitivity);
             test.field_of_view=source.value("field_of_view",test.field_of_view);
 		}
@@ -1193,7 +1196,7 @@ bool native_preview12::save_scene(const std::string& filename)
 		if (const auto* tag = scene_.gameplay_tag(entity))
 			root["entities"].back()["gameplay_tag"] = tag->value;
 		if (const auto* test=scene_.get<playtest_controller_component>(entity))
-			root["entities"].back()["playtest_controller"]={{"move_speed",test->move_speed},{"sprint_multiplier",test->sprint_multiplier},{"respawn_height",test->respawn_height},{"camera_distance",test->camera_distance},{"first_person",test->first_person},{"eye_height",test->eye_height},{"mouse_sensitivity",test->mouse_sensitivity},{"field_of_view",test->field_of_view}};
+			root["entities"].back()["playtest_controller"]={{"move_speed",test->move_speed},{"sprint_multiplier",test->sprint_multiplier},{"respawn_height",test->respawn_height},{"camera_distance",test->camera_distance},{"first_person",test->first_person},{"first_person_shadow",test->first_person_shadow},{"eye_height",test->eye_height},{"mouse_sensitivity",test->mouse_sensitivity},{"field_of_view",test->field_of_view}};
 		if (const auto* map_object = scene_.map_object(entity))
 		{
 			root["entities"].back()["map_object"] = {{"static", map_object->is_static},
@@ -1400,6 +1403,7 @@ bool native_preview12::load_scene(const std::string& filename)
 				test.camera_distance=source.value("camera_distance",test.camera_distance);
             test.first_person=source.value("first_person",test.first_person);
             test.eye_height=source.value("eye_height",test.eye_height);
+            test.first_person_shadow=source.value("first_person_shadow",test.first_person_shadow);
             test.mouse_sensitivity=source.value("mouse_sensitivity",test.mouse_sensitivity);
             test.field_of_view=source.value("field_of_view",test.field_of_view);
 			}
@@ -1555,6 +1559,10 @@ void native_preview12::render()
 			[&](scene_entity entity, transform_component& transform, model_renderer_component& renderer)
 			{
 				if (!renderer.visible) return;
+                // PLAYER_SHADOW 影用の深度パスだけで除外し 地形や他の配置物は従来通り描く
+                if (first_person_active_ && entity==active_player_)
+                    if (const auto* player=scene_.get<playtest_controller_component>(entity);
+                        player && !player->first_person_shadow) return;
 				if (auto model = model_resources_.find(renderer.asset_path))
 					model_renderer_.render(commands, *model, make_world(transform), shadow_view, shadow_projection,
 						nullptr, 0.0f, animation_system_.pose(entity), {}, false, false, true);
@@ -1737,7 +1745,8 @@ void native_preview12::render()
     bool player_in_scene=false;
     scene_.for_each<playtest_controller_component>([&](scene_entity,const auto&) { player_in_scene=true; });
     ImGui::SameLine();
-    if (editor_ui::Button(walk_test_ ? (player_paused_ ? "Resume" : "Pause") : (player_in_scene ? "Play" : (play_mode_ ? "Pause" : "Play")))) toggle_play();
+    if (walk_test_) ImGui::TextDisabled(u8"Escでポーズ");
+    else if (editor_ui::Button(player_in_scene || !play_mode_ ? "Play" : "Pause")) toggle_play();
     ImGui::SameLine(); if(ImGui::Button("Scene View")) ImGui::SetWindowFocus("Scene View");
     ImGui::SameLine(); if(ImGui::Button("Game View")) ImGui::SetWindowFocus("Game View");
     ImGui::SameLine(); if(ImGui::Button(u8"2画面")){editor_docking::two_views()=true;editor_docking::reset_requested()=true;}
@@ -2510,6 +2519,7 @@ void native_preview12::render()
 	{
 		ImGui::Separator(); editor_ui::TextUnformatted("Player Controller");
         editor_ui::Checkbox("First Person",&test->first_person); record_component_edit();
+        ImGui::Checkbox(u8"一人称でプレイヤーの影を出す",&test->first_person_shadow); record_component_edit();
         editor_ui::SliderFloat("Eye Height (m)",&test->eye_height,0.2f,3.0f); record_component_edit();
         editor_ui::SliderFloat("Mouse Sensitivity",&test->mouse_sensitivity,0.01f,0.5f); record_component_edit();
         editor_ui::SliderFloat("Player FOV",&test->field_of_view,45.0f,110.0f); record_component_edit();
@@ -2679,8 +2689,10 @@ LRESULT native_preview12::handle_message(HWND hwnd, UINT message, WPARAM wparam,
 	switch (message)
 	{
 	case WM_KILLFOCUS:
-		if (walk_test_) set_player_paused(true);
         mouse_look_=false; ClipCursor(nullptr); SetCursor(LoadCursor(nullptr,IDC_ARROW)); return 0;
+    case WM_SETFOCUS:
+        if (walk_test_ && first_person_active_ && !player_paused_) mouse_look_=true;
+        break;
 	case WM_LBUTTONDOWN:
 		if (first_person_active_ && !player_paused_) { mouse_look_=true; update_player_cursor(); } break;
 	case WM_SETCURSOR:

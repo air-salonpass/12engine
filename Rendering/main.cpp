@@ -1,4 +1,4 @@
-﻿#include <time.h>
+#include <time.h>
 
 #include "DirectX12/NativePreview.h"
 namespace
@@ -54,7 +54,8 @@ int WINAPI WinMain(_In_ HINSTANCE instance, _In_opt_  HINSTANCE prev_instance, _
         std::string argument = cmd_line ? cmd_line : "";
         if (argument.size() > 1 && argument.front() == '"' && argument.back() == '"')
             argument = argument.substr(1, argument.size() - 2);
-        return std::filesystem::path(argument).extension() == ".jscene" ? argument : std::string{};
+        const auto extension=std::filesystem::path(argument).extension();
+        return extension==".jscene" || extension==".json" ? argument : std::string{};
     }());
 	active_application = application.get();
 	SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(active_application));

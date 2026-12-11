@@ -354,7 +354,7 @@ bool gltf_model12::build_gpu_resources()
 			target.index_view.Format = DXGI_FORMAT_R32_UINT;
 
             // PERF_MESHLET_BUILD 対応しないGPUでは頂点とIndexの通常描画だけを準備する
-            if (device_->supported_features().mesh_shader == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED) continue;
+            if (!device_->experimental_mesh_shaders()) continue;
             // PERF_TERRAIN_GRASS 草は小さな葉をまとめて通常描画する
             // 追加のMeshlet生成と転送を省き 地形を塗るたびのCPU負荷を抑える
             if (target.material>=0 && size_t(target.material)<source_.materials.size() &&

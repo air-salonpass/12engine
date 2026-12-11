@@ -66,6 +66,12 @@ bool directx12_device::initialize(bool enable_debug_layer)
 	D3D12_FEATURE_DATA_D3D12_OPTIONS7 options7{};
 	if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &options7, sizeof(options7))))
 		capabilities_.mesh_shader = options7.MeshShaderTier;
+    // PERF_MESH_SHADER 機能が検出されても描画が崩れる環境があるため 通常起動では使わない
+    // 検証専用の起動設定と対応GPUが揃ったときだけ PSOとMeshletを作る
+    wchar_t setting[2]{};
+    experimental_mesh_shaders_ = capabilities_.mesh_shader != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED &&
+        GetEnvironmentVariableW(L"JISAKU_EXPERIMENTAL_MESH_SHADER", setting, _countof(setting)) == 1 &&
+        setting[0] == L'1';
 	return true;
 }
 
